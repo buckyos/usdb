@@ -265,6 +265,11 @@ fresh validator 会拒绝。这是 public-network reorg policy 的实现缺口�
 2. 深层 BTC reorg 触发 USDB chain 回退到最后一个仍可验证的 selector，并有确定的
    detection、rewind、restart/joiner 流程。
 
+[UIP-0019](./UIP-0019-btc-reorg-recovery.md) 现以第二种方向形成 Standards Track Draft，
+进一步要求首个确证失效块的有效父块、完整前缀证明、有序授权恢复与持续旧分支拒绝。
+其 Q1～Q8 工作基线已收敛，仍待项目组公开讨论、准确契约冻结和实现验收；
+本引用不激活任何网络，也不表示上述缺口已经完成。
+
 阈值 signer/publisher 不属于 v1 必选组件。future SPV/header-chain policy 仍保留为
 去信任化升级方向。在上述 public-network reorg policy 未完成 live E2E 前，
 `btc_anchor_policy_version = 1` 只能视为 bounded stale-replay guard，不能宣称提供完整

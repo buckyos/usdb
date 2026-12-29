@@ -37,6 +37,10 @@
 - [USDB 独立 DAO Bootstrap 参数、部署与验收核对](./usdb-independent-dao-bootstrap-review-2026-09-06.md)
 - [USDB testnet-v0 深 BTC 重组停链与整网重置](./usdb-testnet-v0-deep-btc-reorg-operations.md)
 - [USDB chain BTC 深重组恢复设计与实施计划](../usdb-btc-deep-reorg-recovery-design.md)：planned，统一恢复文件、客户端与矿工恢复、节点工具和独立 UIP 边界；尚不可用于线上回退。
+- [UIP-0019：BTC 重组恢复](../UIP/UIP-0019-btc-reorg-recovery.md)：Standards Track / Draft，已收敛 Q1～Q8，尚待项目组公开讨论、实现验收与网络采用，未激活。
+- [BTC 深重组恢复决策与统一状态机](../usdb-btc-recovery-review.md)、[测试向量](../usdb-btc-recovery-test-vectors.md)：M0 评审规格，待关键决策与验收参数冻结；向量尚未执行。
+- [首版持续运行测试网恢复策略](../usdb-btc-recovery-testnet-policy.md)：Q4～Q6 授权、历史分发与客户端采用基线；未修改网络配置。
+- [数据保留与恢复验收](../usdb-btc-recovery-retention-and-acceptance.md)：Q7～Q8 的副本、保留范围、恢复时间与试运行基线，官方矿工兼任恢复节点，尚未实测。
 - [Balance-History 发布与 Snapshot 分发](./balance-history-release-and-snapshot-distribution.md)
 - [Balance-history Snapshot 与 Indexer Checkpoint 兼容规则](./balance-history-indexer-checkpoint-compatibility.md)
 - [USDB testnet-v1 网络包与首版发布准备](./usdb-testnet-v1-network-bundle.md)

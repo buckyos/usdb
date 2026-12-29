@@ -69,11 +69,16 @@ RPC 和运行参数同样必须显式区分边界：BTC-side 状态服务使用
 - [UIP-0016-miner-pass-operation-eligibility.md](./UIP-0016-miner-pass-operation-eligibility.md)：MinerPass V2 首次零余额开户、来源证明与跨地址继承；保留 Draft 状态，testnet-v1 网络包已冻结，部署验收另行记录。
 - [UIP-0017-miner-pass-upgrade-and-legacy-rights.md](./UIP-0017-miner-pass-upgrade-and-legacy-rights.md)：存量 MinerPass 默认保留、跨版本继承与例外权益处置提案要求；Draft，尚无激活或迁移实现。
 - [UIP-0018-miner-btc-anchor-gap-policy.md](./UIP-0018-miner-btc-anchor-gap-policy.md)：Miner BTC anchor gap 推荐策略、历史选高、观测与实施验收；Informational / Draft，建议默认 2、允许本地覆盖，无共识激活；Go 第一批已提交；节点工具第二批本地回归通过并提交，尚未发布；独立多节点 gap/延迟/恢复矩阵本地通过，经济与 activation 组合待补齐。
+- [UIP-0019-btc-reorg-recovery.md](./UIP-0019-btc-reorg-recovery.md)：BTC 重组后的确定性恢复、安全前缀、2-of-3 授权、有序恢复历史、持久分支拒绝与节点状态机；Standards Track / Draft，Q1～Q8 工作基线已收敛，待项目组公开讨论、准确契约冻结和实现验收，未激活。
 - [uip-split-design.md](./uip-split-design.md)：经济模型拆分与标准化顺序。
 
-待标准化方案：[USDB chain BTC 深重组恢复设计与实施计划](../usdb-btc-deep-reorg-recovery-design.md)。
-该方案拟通过独立的 Standards Track UIP 定义安全区块、恢复授权、废弃分支拒绝和历史重放，
-目前仅为非规范设计稿，尚未分配 UIP 编号或激活；CLI、备份和发布编排继续放在设计与运维文档中。
+恢复协议主稿为 UIP-0019 Draft；[设计与实施计划](../usdb-btc-deep-reorg-recovery-design.md)
+继续维护组件、CLI、备份与发布编排，不与 UIP 并行定义另一套协议。
+评审配套：[关键决策与统一状态机](../usdb-btc-recovery-review.md)、
+[恢复测试向量](../usdb-btc-recovery-test-vectors.md)；不是已通过的实现验收。
+Q1～Q8 已确认工作基线，项目组公开讨论待完成；[Q4～Q6 首版测试网方案](../usdb-btc-recovery-testnet-policy.md)
+记录恢复授权、静态历史分发与客户端采用方式，尚未激活。
+[Q7～Q8 数据保留与恢复验收](../usdb-btc-recovery-retention-and-acceptance.md)记录官方矿工兼任恢复节点及按需重放环境，预算未经性能实测。
 
 ## 跨 UIP 术语索引
 
@@ -89,6 +94,7 @@ RPC 和运行参数同样必须显式区分边界：BTC-side 状态服务使用
 | `query_context`、`expected_state`、`external_state`、`candidate_pass`、`candidate_set_view`、`top_ranked_candidate`、`collab_breakdown` | [UIP-0006](./UIP-0006-usdb-economic-state-view.md) | BTC-side USDB 历史查询、经济审计集合和确定性排序。 |
 | `ProfileSelectorPayload`、`selected_pass`、`btc_anchor_age_blocks`、`btc_anchor_policy_version`、`btc_anchor_max_age_blocks`、USDB miner、USDB validator | [UIP-0007](./UIP-0007-usdb-consensus-profile-selector.md) | USDB block 选择的 pass、链上 selector payload、父子 BTC anchor transition 和验证角色。 |
 | miner anchor gap、配置 gap、实际 gap | [UIP-0018](./UIP-0018-miner-btc-anchor-gap-policy.md) | 本地矿工推荐策略与观测术语，不是链上字段或额外共识条件；仍受 UIP-0007 约束。 |
+| safe USDB head、recovery epoch、recovery record、removed root、local pause、common recovery incident | [UIP-0019](./UIP-0019-btc-reorg-recovery.md) | 恢复控制历史、安全前缀、分支排除与事故作用域；Draft，未激活；本地 upstream_reorg_epoch 不等于全网恢复序列。 |
 | `btc_activation_record`、`btc_registry_revision`、`activation_registry_id`、`active_version_set`、`usdb_activation_checkpoint`、`usdb_activation_schedule`、`resolved_usdb_versions` | [UIP-0008](./UIP-0008-protocol-versioning-and-activation-matrix.md) | BTC 单版本族记录、完整 registry 快照，以及 USDB chain 的完整激活检查点和按高度 lookup。 |
 | `source_owner`、`mint_owner`、`balance_before_tx`、`ever_valid_owner`、`can_open`、`source_proof` | [UIP-0016](./UIP-0016-miner-pass-operation-eligibility.md) | V2 mint 资格、链上来源与一次性开户历史；仅适用于显式选择对应规则的网络，不等于业务内容签名授权。 |
 | `candidate_energy`、`candidate_level`、`leader_quote_active` | [UIP-0014](./UIP-0014-leader-quote-activity-and-candidate-energy.md) | USDB-chain policy 应用于 selected pass 的实际候选能量和等级。 |

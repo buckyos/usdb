@@ -2,10 +2,24 @@
 
 Document Type: Design and Implementation Plan
 Status: Draft for Review, Non-Normative
-Updated: 2026-10-24
+Updated: 2026-12-29
 Related UIPs: UIP-0000, UIP-0006, UIP-0007, UIP-0008, UIP-0009, UIP-0010, UIP-0011, UIP-0012, UIP-0013, UIP-0014, UIP-0018
 Discussion: https://github.com/buckyos/usdb/issues/33
 Related Governance Discussion: https://github.com/buckyos/usdb/issues/32
+
+协议主稿现为 [UIP-0019：BTC Reorg Recovery for USDB Chain](UIP/UIP-0019-btc-reorg-recovery.md)，
+Status 为 Draft，尚待项目组公开讨论且未激活。本文继续维护实施拆分与背景，
+不与 UIP-0019 并行定义另一套恢复协议。
+
+2026-12-29 评审补充：[关键决策与统一状态机](usdb-btc-recovery-review.md)、
+[恢复测试向量](usdb-btc-recovery-test-vectors.md)。补充稿面向持续运行测试网，细化事件、
+门禁、授权冲突和待定项；同样为非规范评审材料，不表示本设计已获批准或已经实现。
+
+同日设计基线确认：Q1～Q3 已获用户认可；共同恢复限于确证 BTC 重组导致需撤销的
+USDB 历史。无影响事件/单机故障按补充稿本地复验或维修，`resume_verified` 不再作为
+默认全网授权事件。Q4～Q6 也已确认设计基线，见[首版测试网方案](usdb-btc-recovery-testnet-policy.md)；
+具体保管人、镜像和升级窗口后续落实。Q7～Q8 也已确认工作基线：官方两台矿工兼任
+恢复节点、F 按需启动；见[数据保留与恢复验收](usdb-btc-recovery-retention-and-acceptance.md)，仍待实测和项目公开讨论。
 
 ## 1. 目标与设计结论
 
@@ -28,9 +42,9 @@ BTC canonical history 继续作为 BTC-side USDB economic state 的权威来源�
 用于审计，不赋予已经失效的 BTC 状态继续参与共识的资格。第一阶段自动化负责安全停机
 和按已批准文件执行恢复；节点不根据各自即时 BTC tip 自行决定回退高度。
 
-**需要独立的 Standards Track UIP。** 安全区块选择、区块有效性、废弃分支拒绝、
-恢复授权与 fresh joiner 重放均影响共识，不属于纯运维流程。第 14 节定义 UIP 边界。
-本次不分配 UIP 编号、不修改已激活协议，也不提供可在线执行的恢复命令。
+**协议部分已收敛为 Standards Track / UIP-0019 Draft。** 安全区块选择、区块有效性、
+废弃分支拒绝、恢复授权与 fresh joiner 重放均影响共识，不属于纯运维流程。
+第 14 节定义文档边界；草案不修改已激活协议，也不提供可在线执行的恢复命令。
 
 文中“必须”等用语表示拟议设计约束；只有后续 UIP 和对应网络激活完成后，才能成为
 该网络的规范要求。矿工 anchor gap、更多确认数和普通重试只能降低触发概率或改善可用性，
@@ -97,7 +111,7 @@ BTC-side 回滚完成、RPC 恢复或容器健康，都不表示旧 USDB chain �
 | earliest affected block | 在选定旧 USDB 分支上，第一个经证据确认其 BTC selector 已失效的区块 |
 | safe USDB head | earliest affected block 的有效父块，固定 `number/hash/state_root` |
 | recovery artifact | 绑定网络、BTC 分叉证据、恢复动作、安全区块及授权的规范化恢复文件 |
-| network recovery epoch | 全网恢复决定的有序编号，与前一恢复文件的 hash 绑定 |
+| network recovery epoch | 有序恢复控制记录编号，包含 rewind/authority_update，与前一决定 hash 绑定，不等于 BTC 事故次数 |
 | local upstream reorg epoch | 现有 indexer 的 `upstream_reorg_epoch`，仅表示该数据库经历的回滚次数 |
 | removed branch | 受影响区块及其所有后代；保留归档但不能重新成为 canonical history |
 | fresh joiner | 从干净链数据库或获准检查点加入、独立验证恢复规则的新节点 |
@@ -154,8 +168,9 @@ BTC fork point 和 anchor 索引可缩小扫描范围，但不能省略范围完
 ### 5.3 不回退与不可恢复情况
 
 若完整影响分析证明选定旧分支没有受影响区块，可提出 `resume_verified` 动作，保留链头。
-它仍须绑定已核对分支、BTC 证据和适用范围；不是“看到 READY 就清 latch”。只对某台机器
-发生的旧版误报，应保留本机审计记录，不伪造全网恢复事件。
+按 2026-12-29 确认的 Q2，该动作是本机复验记录，不要求全网恢复签名或新增网络 epoch。
+它仍须绑定已核对分支、BTC 证据和适用范围；不是“看到 READY 就清 latch”。旧版误报与
+本机损坏修复同样保留本机审计记录，不伪造全网恢复事件。
 
 若 `S` 的 trie state 已被裁剪，执行器可通过保留的有效历史、获准检查点或 fresh sync
 重建，但最终必须核对精确 `S.hash/state_root`。`SetHead` 可能退到更早的有状态区块，
@@ -176,15 +191,15 @@ BTC fork point 和 anchor 索引可缩小扫描范围，但不能省略范围完
 | 身份 | schema/policy version、network/chain ID、genesis hash、registry binding |
 | 顺序 | incident ID、network recovery epoch、previous artifact hash |
 | BTC 证据 | old/new branch、fork point、新 anchor height/hash、header/work 与派生状态证据引用 |
-| USDB 决定 | `rewind` 或 `resume_verified`、被审计分支、与动作对应的区块边界 |
+| USDB 决定 | `rewind`、被审计分支及回退边界；`resume_verified` 按已确认 Q2 另存本机复验记录 |
 | 分支约束 | 失效的 BTC 状态身份、被废弃 USDB 分支根及后代拒绝规则 |
 | 恢复输入 | BTC-side 状态摘要、历史保留要求、允许的 checkpoint 与其恢复历史绑定 |
 | 兼容性 | 最低客户端能力、适用规则版本、激活和旧客户端处理要求 |
 | 完整性与授权 | canonical hash、domain-separated signature、signer set/version 与授权证明 |
 
 `rewind` 必须给出首个受影响块 `B` 及其父块 `S` 的 number/hash/state_root。
-`resume_verified` 没有受影响块 `B`，应固定已经完整核对并保留的链头三元组；后续恢复验证
-以该链头为目标，不得虚构失效区块或回退边界。
+`resume_verified` 没有受影响块 `B`，作为本地记录固定已经完整核对并保留的链头三元组；
+以该链头为复验目标，不得虚构失效区块或回退边界。它不进入全网恢复授权序列。
 
 canonical encoding、hash 算法、签名算法、门限、密钥轮换和吊销规则需在 UIP 中冻结。
 自哈希／签名计算排除哪些 envelope 字段必须明确定义。解析应拒绝 duplicate key、未知
@@ -382,27 +397,27 @@ P1 可在规范评审期间做只读原型。P2/P3 在隔离 regtest 中验证�
 | --- | --- | --- |
 | finality 策略 | BTC canonical authority + deterministic rewind | 超出恢复范围时的治理／迁移边界 |
 | 事件判定 | 哈希／身份冲突证据；unavailable 不等于 invalid | 证据格式、保留时点、复核数据源要求 |
-| 授权 | 显式授权文件 + 节点独立复核 | signer、门限、算法、轮换、吊销、与 release 签名的关系 |
-| 文件历史 | epoch + previous hash；不可覆盖冲突决定 | 可信发现、陈旧视图防护、registry／manifest／链配置的职责 |
+| 授权 | 已确认 2-of-3 独立 Ed25519 签名、独立 recovery key 与有序轮换 | 具体保管人、公钥、准确编码和异常撤销处理 |
+| 文件历史 | 已确认静态双源、持久有序缓存、无周期续签及当前性假设 | 镜像落实、准确发现契约、连续事故续接与配置职责 |
 | 恢复范围 | 只保留可验证前缀 | 最大范围、bootstrap origin 与历史不足的退出条件 |
 | 客户端兼容 | 验证器强制规则，覆盖 fresh joiner | 版本字段、网络激活、旧客户端隔离、既有停机网络升级方式 |
-| 矿工恢复 | 安全区块验证后试挖，再逐步恢复 | 独立节点数、试挖块数、观察窗口、批准主体 |
-| 可用性目标 | 记录完整恢复成本 | RTO、历史／备份容量、可接受停机时间与演练规模 |
+| 矿工恢复 | 已确认官方矿工 A/B + 按需 F；单矿工后双矿工，100 块/60 分钟/两次 anchor 前进同时满足 | 精确运维策略版本与真实演练证据 |
+| 可用性目标 | 已确认 288 热 undo、7 日/4 周备份、热 6h/总 24h/冷 48h 预算 | 目标硬件容量、完整阶段耗时、可达到范围与实际保留下限 |
 
-这些未决项不能用实现默认值或发布脚本临时填补。第一轮应先冻结授权和客户端有效性边界，
-再实现可写恢复内核。
+Q1～Q8 工作基线已确认；剩余准确契约和项目组公开讨论议题以 UIP-0019 第 11 节为准。
+这些未决项不能用实现默认值或发布脚本临时填补，也不能把预算当作实测结果。
 
 ## 14. 独立 UIP 的定位与推进
 
 ### 14.1 为什么是 Standards Track
 
 依据 [UIP-0000](UIP/UIP-0000-uip-process.md)，影响共识、验证、状态承诺或经济结算的规则
-应使用 Standards Track。拟议独立提案可暂称 **BTC Reorg Recovery and Canonical History**，
-Layer 覆盖 Consensus / Validator / Recovery；编号在进入正式提案流程时分配。
+应使用 Standards Track。现已形成 **UIP-0019: BTC Reorg Recovery for USDB Chain**，
+Layer 覆盖 CrossChain / Consensus / Validator / Recovery，状态为 Draft。
 
 | 文档 | 负责内容 |
 | --- | --- |
-| 新 Standards Track UIP | orphan state 是否有效、安全区块算法、恢复授权与排序、分支拒绝、历史重放、状态语义、兼容与激活 |
+| UIP-0019 Draft | orphan state 有效性、安全区块算法、恢复授权与排序、分支拒绝、历史重放、状态语义、兼容与激活 |
 | 本设计与实施计划 | 组件拆分、持久执行、备份、CLI 设计、阶段安排和验收组织 |
 | 后续运维 runbook | 已发布能力下可直接执行的操作、进度判断、备份位置和故障处理 |
 | 可选 Process UIP | 只有需要独立、长期治理规范时，再拆分人员审批和事故协调流程 |
@@ -420,10 +435,9 @@ Standards Track 的规范边界；不能全部藏在 Process UIP 或运维手册
 
 ### 14.3 推进顺序
 
-1. 评审本方案，确认策略和授权模型边界，将未冻结事项列为 UIP 的显式 TODO。
-2. 分配独立编号并提交 `Draft / Standards Track`，按 UIP-0000 提供激活矩阵、受影响版本字段、
-   向后兼容和规范测试向量；此时不要求生产实现已完成。
-3. 用 P1/P2 原型验证算法、错误语义与状态边界，评审后进入 Review，逐项消除阻断性 TODO。
+1. 已完成 Q1～Q8 工作基线与 UIP-0019 Draft 整理，保留显式待冻结项。
+2. 将本 Draft 提交项目组公开讨论，在 #33 或关联讨论中记录结论、异议与修订；草案发布不表示评审通过。
+3. 用 P1/P2 原型验证算法、错误语义与状态边界，完成公开评审后进入 Review，逐项消除阻断性 TODO。
 4. 经 Last Call／Final 及相应网络激活流程，完成 P4/P5 演练后才开放正式恢复能力。
 
 `Draft` 可以先于实现，`Final` 也不自动等于任一网络已激活。当前代码、原有测试网重置规程
