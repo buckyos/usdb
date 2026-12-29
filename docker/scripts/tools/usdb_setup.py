@@ -218,6 +218,8 @@ def edit(layout, node, *, input_fn, output, resource_mode=None, bitcoin_profile=
         updates, recalculate = _collect(env, node, input_fn=input_fn, output=output,
                                         resource_mode=resource_mode, bitcoin_profile=bitcoin_profile, caps=caps)
         candidate = {**env, **updates}
+        if "USDB_FIREWALL_MODE" in updates:
+            node._require_firewall_choice(layout, updates["USDB_FIREWALL_MODE"])
         firewall_changed = bool(set(updates) & {"USDB_FIREWALL_MODE", "USDB_OPERATOR_SSH_PORT", "BTC_P2P_BIND_ADDRESS"})
         if not updates and not recalculate:
             print("No configuration changes; existing files were preserved.", file=output)

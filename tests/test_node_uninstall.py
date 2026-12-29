@@ -113,6 +113,21 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual((self.f.backup / "private/firewall-permission").read_bytes(), original)
             self.assertTrue(self.f.env.exists())
 
+    def test_uninstall_verifies_and_archives_only_matching_service_permission(self):
+        self.permission_probe.stop()
+        with FirewallFixture() as firewall, mock.patch.object(node_firewall.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="usdb")):
+            path = node_firewall.service_rule_path(self.f.bundle, firewall.uid)
+            content = node_firewall.service_rule_content(self.f.bundle, "usdb")
+            path.write_text(content)
+            foreign = node_firewall.service_rule_path("usdb-testnet-v3", firewall.uid)
+            foreign.write_text("preserve")
+            session = self.session()
+            with self.execution():
+                session.run()
+            self.assertFalse(path.exists())
+            self.assertEqual(foreign.read_text(), "preserve")
+            self.assertEqual((self.f.backup / "private/service-permission").read_text(), content)
+
     def test_customized_firewall_permission_blocks_uninstall_before_any_deletion(self):
         self.permission_probe.stop()
         with FirewallFixture() as firewall:

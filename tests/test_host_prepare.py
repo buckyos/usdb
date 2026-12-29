@@ -217,6 +217,14 @@ class HostPrepareInstallTests(unittest.TestCase):
                 for name in ("apt-calls", "curl-calls", "systemctl-calls"):
                     self.assertFalse((self.root / name).exists(), name)
 
+    def test_invalid_or_missing_operator_blocks_all_host_changes(self):
+        for name in ("--help", "absent", "foo bar"):
+            result = self.run_install(docker_user=name)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Docker user", result.stderr)
+            for marker in ("apt-calls", "curl-calls", "systemctl-calls", "group-added"):
+                self.assertFalse((self.root / marker).exists())
+
     def test_install_after_group_addition_requires_new_session_even_when_root_can_access_docker(self):
         (self.bin / "tr").symlink_to(shutil.which("tr"))
         for name, body in {

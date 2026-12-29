@@ -663,6 +663,20 @@ def _same_target(operation, target):
     return operation.get("target") == target and operation.get("phase") not in {"FAILED", "CANCELLED"}
 
 
+def _submit_saved(layout, operation):
+    """Keep the original operation ID visible even if systemd submission fails."""
+    try:
+        node.start_controller_unit(layout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ValueError(
+            f"MINING_SUBMISSION_UNCONFIRMED: operation {operation['operation_id']} was saved. "
+            "Check usdb-node mining status before retrying. If still pending and the controller "
+            "is stopped, restore controller access and run usdb-node up to resume the same request. "
+            f"Controller error: {error}"
+        ) from error
+    return {**operation, "outcome": "controller_submitted"}
+
+
 def submit(layout: node.ReleaseLayout, *, address=None, threads=1, first_node=False, expect_pass=None, disable=False,
            yes=False, json_output=False):
     import usdb_peers
@@ -675,8 +689,7 @@ def submit(layout: node.ReleaseLayout, *, address=None, threads=1, first_node=Fa
         if not _same_target(existing, target):
             raise ValueError("MINING_OPERATION_BUSY: another target is pending; use mining disable to cancel")
         # Attaching is read-only and must work while the controller owns the lock.
-        node.start_controller_unit(layout)
-        return {**existing, "outcome": "controller_submitted"}
+        return _submit_saved(layout, existing)
     if not disable and usdb_peers.pending(layout):
         raise ValueError("PEER_OPERATION_PENDING: wait for peers status to show APPLIED before enabling mining")
     if disable and not yes:
@@ -731,8 +744,7 @@ def submit(layout: node.ReleaseLayout, *, address=None, threads=1, first_node=Fa
             result = operation
     # A disconnect between the durable write and this submission is recoverable
     # with mining enable/disable or up; systemd also resumes it after host restart.
-    node.start_controller_unit(layout)
-    return {**result, "outcome": "controller_submitted"}
+    return _submit_saved(layout, result)
 
 
 def validate_start(layout: node.ReleaseLayout):

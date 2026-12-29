@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
+import os
 from pathlib import Path
 import pwd
 import shlex
@@ -191,9 +194,27 @@ def inspect_monitor(layout, *, node):
     return _observe_unit(report, unit, "Monitor")
 
 
+def _up_in_progress(layout) -> bool:
+    """A stale operation record alone is not evidence of a running up."""
+    path = layout.node_env.parent / ".usdb-node-operation.lock"
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            record = json.loads(source.read(4096))
+            if not isinstance(record, dict) or record.get("operation") != "up":
+                return False
+            try:
+                fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except (OSError, ValueError, RecursionError):
+        pass
+    return False
+
+
 def inspect_controller(layout, *, node) -> dict:
     """Keep controller runtime and paired monitor boot policy independently visible."""
     report = _inspect_controller(layout, node=node)
+    report["up_in_progress"] = _up_in_progress(layout)
     report["monitor"] = inspect_monitor(layout, node=node)
     return report
 
@@ -276,18 +297,46 @@ def autostart_notice(controller: dict, *, command=("usdb-node",)) -> dict:
                 severity="WARN" if state else notice["severity"], summary=notice["summary"] + " " + detail)
 
 
+def _startup_guidance(report, controller):
+    """Refine automatic recovery only. Readiness and actual up decisions are independent."""
+    if report.get("up", {}).get("mode") != "automatic":
+        return
+    active = controller.get("runtime_state") if controller.get("observation_available") else None
+    running = active in {"active", "activating", "reloading"}
+    if active == "deactivating":
+        summary = "Shutdown is in progress. Wait for it to finish before starting again."
+        mode, actions = "observe", ["usdb-node controller status"]
+    elif running or controller.get("up_in_progress"):
+        owner = "The bootstrap controller" if running else "A startup operation"
+        summary = f"{owner} is already running. No additional up is needed."
+        logs = "usdb-node controller logs --follow" if running else "usdb-node logs"
+        mode, actions = "observe", ["usdb-node status --watch", logs]
+    elif controller["state"] == "installed" and (
+        active != "inactive" or controller.get("load_state") != "loaded"
+        or controller.get("configuration_state") in {"custom", "unverified"}
+    ):
+        summary = "Check the controller before retrying startup."
+        mode = "manual"
+        actions = ["usdb-node controller logs --follow" if active == "failed" else "usdb-node controller status"]
+    else:
+        return
+    report["up"] = dict(mode=mode, summary=summary)
+    report["next_actions"] = actions
+
+
 def apply_controller_guidance(report: dict) -> None:
     """Add operator actions while keeping runtime readiness and foreground startup intact."""
     controller = report["checks"].get("controller")
     if not controller:
         return
+    _startup_guidance(report, controller)
     overall = report["overall_state"]
     configuration = controller.get("configuration_state", controller["state"])
     actions, guidance = [], []
     install = controller.get("install_command", "usdb-node controller install")
     monitor_configuration = controller.get("monitor", {}).get("configuration_state")
     if configuration == "missing":
-        if overall in STARTABLE_STATES:
+        if overall in STARTABLE_STATES and not controller.get("up_in_progress"):
             actions.append(install)
         guidance.append("For background startup, run usdb-node controller install; explicit foreground operation uses usdb-node up --foreground.")
     elif configuration in {"custom", "unverified"}:

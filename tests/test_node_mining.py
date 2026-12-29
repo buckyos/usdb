@@ -21,6 +21,18 @@ class Interrupted(BaseException):
 
 
 class MiningTests(unittest.TestCase):
+    def test_controller_access_failure_preserves_id_and_resume_advice(self):
+        with MiningFixture() as f:
+            with mock.patch.object(NODE, "start_controller_unit", side_effect=subprocess.CalledProcessError(1, ["sudo"])):
+                with self.assertRaisesRegex(ValueError, "MINING_SUBMISSION_UNCONFIRMED") as problem:
+                    MINING.submit(f.layout, address=ADDRESS, first_node=True, yes=True)
+            saved = MINING.read_state(f.layout)
+            self.assertIn(saved["operation_id"], str(problem.exception))
+            self.assertIn("usdb-node mining status", str(problem.exception))
+            self.assertIn("usdb-node up", str(problem.exception))
+            attached = MINING.submit(f.layout, address=ADDRESS, first_node=True, yes=True)
+            self.assertEqual(attached["operation_id"], saved["operation_id"])
+
     def test_native_preflight_accepts_ready_foreground_with_background_validation_pending(self):
         with MiningFixture() as f:
             f.update_env(SNAPSHOT_MODE="assumeutxo", BTC_TXINDEX="0")

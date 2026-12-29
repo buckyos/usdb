@@ -80,6 +80,7 @@ NODE_KIT_FILES = (
     "docker/scripts/tools/node_doctor.py",
     "docker/scripts/tools/node_image_progress.py",
     "docker/scripts/tools/node_controller_status.py",
+    "docker/scripts/tools/node_operator.py",
     "docker/scripts/tools/node_background_services.py",
     "docker/scripts/tools/node_rebuild.py",
     "docker/scripts/tools/node_uninstall.py",

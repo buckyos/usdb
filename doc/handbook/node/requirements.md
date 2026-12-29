@@ -53,7 +53,9 @@ CPU 上限仍为 2 核当量。
 
 ## 运行账号与数据盘
 
-选择一个普通运维账号，并始终使用它执行安装器和 `usdb-node`。可以使用已有账号；不要求用户名必须为 `usdb`。账号需要可用的 sudo 权限，用于准备软件和安装后台管理服务。
+包含专用账号支持的发行版默认使用普通账号 `usdb`。从管理员终端运行 Release 安装入口，核对账号、主目录、Docker 授权和网络名称后确认。安装器会按需创建账号、准备依赖并预置该网络的两个系统服务。它不会配置 SSH 登录，也不会把 `usdb` 加入 sudo 组。
+
+管理员负责软件包、主机防火墙、数据盘权限和系统服务定义。用 `sudo -iu usdb` 切换到运行账号，后续的配置、身份、挖矿、启动和监控都在这个账号下进行。已有部署继续使用原账号和数据目录，安装器不会迁移文件或改变服务归属。
 
 Docker 组拥有主机级控制权限，只给需要管理节点的账号授权。不要为了绕过权限错误改用 `sudo usdb-node setup`，否则可能把配置写入另一个账号的主目录。
 
@@ -67,7 +69,7 @@ findmnt --target /data
 df -h /data
 ```
 
-若没有 `/data`，请改用实际数据盘路径。确认挂载设备和容量正确，再为当前运维账号准备一个可写的数据目录。不要把尚未挂载的数据盘路径误认为已可用；也不要递归修改已有其他服务目录的所有者。
+若没有 `/data`，请改用实际数据盘路径。确认挂载设备和容量正确，再为运行账号准备一个可写的数据目录。新装时可在安装器创建账号后，由管理员为尚不存在的目录执行 `sudo install -d -m 0700 -o usdb -g usdb /data/usdb`。不要把尚未挂载的数据盘路径误认为已可用；也不要递归修改已有其他服务目录的所有者。
 
 `setup` 在询问目录前显示默认 `~/.usdb` 所在文件系统的总容量、当前可用空间和要求。
 每次输入目录后都会检查其实际所在文件系统；目录尚未创建时，检查最近的已存在父目录。
@@ -98,10 +100,10 @@ df -h /data
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl python3 tar coreutils bash
+sudo apt-get install -y ca-certificates curl python3 tar coreutils bash sudo util-linux
 ```
 
-其他发行版使用对应的包管理器安装上述工具。Docker、Compose、Git、jq 和用于身份校验的 OpenSSL 等完整节点依赖，在安装节点工具后通过 `usdb-node prepare-host` 检查和准备，步骤见[安装与入网](install.md)。已有容器工作负载的主机如提示软件包冲突，先处理冲突，不直接卸载现有运行时。
+其他发行版使用对应的包管理器安装上述工具。专用账号模式要求 systemd、sudo、visudo、runuser 和标准的 `/usr/bin/docker`。管理员确认后，安装器按需准备 Docker、Compose、Git、jq 和 OpenSSL 等依赖。在运行账号下通过 `usdb-node prepare-host` 复检，步骤见[安装与入网](install.md)。已有容器工作负载的主机如提示软件包冲突，先处理冲突，不直接卸载现有运行时。
 
 ## 端口与防火墙
 

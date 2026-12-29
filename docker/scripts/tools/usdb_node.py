@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import getpass
 import grp
 import hashlib
 import json
@@ -339,7 +338,7 @@ def _controller_install_context(launcher: Path | None = None) -> ControllerInsta
         raise ValueError("docker is required before installing the bootstrap controller")
     if os.geteuid() != 0 and shutil.which("sudo") is None:
         raise ValueError("sudo is required to install the systemd bootstrap controller")
-    account = pwd.getpwuid(os.getuid())
+    account = pwd.getpwuid(os.geteuid())
     return ControllerInstallContext(
         launcher=stable_launcher,
         docker_launcher=Path(docker_command).absolute(),
@@ -350,6 +349,12 @@ def _controller_install_context(launcher: Path | None = None) -> ControllerInsta
 
 def _install_service_unit(destination: Path, content: str, service_user: str) -> None:
     """Write a generated unit without changing its enablement or runtime state."""
+    import node_operator
+    if node_operator.managed(destination):
+        if destination.read_text() != node_operator.MARKER + content:
+            raise ValueError(f"Administrator-managed unit {destination.name} differs. "
+                             "Review the release installer and requested controller settings.")
+        return
     if destination.is_symlink():
         raise ValueError(f"refusing to replace symlinked controller unit: {destination}")
     if destination.is_file():
@@ -398,13 +403,18 @@ def install_controller_unit(
     destination = controller_unit_path(layout)
     import node_monitor
     import node_background_services
+    import node_operator
+    dedicated = node_operator.managed(destination)
+    if dedicated != node_operator.managed(node_monitor.unit_path(layout, sys.modules[__name__])):
+        raise ValueError("Incomplete dedicated services. Have the administrator rerun the release installer.")
     legacy = node_background_services.legacy_monitor_plan(layout, sys.modules[__name__], context)
     _install_service_unit(destination, content, context.service_user)
     import node_firewall
     node_firewall.ensure(layout, sys.modules[__name__], context)
     node_monitor.install(layout, sys.modules[__name__], context)
     node_background_services.retire_legacy_monitor(legacy, sys.modules[__name__])
-    _privileged_command(["systemctl", "daemon-reload"])
+    if not dedicated:
+        _privileged_command(["systemctl", "daemon-reload"])
     _privileged_command(["systemctl", "enable" if node_monitor.enabled(layout, sys.modules[__name__]) else "disable", node_monitor.unit_name(layout)])
     _privileged_command(["systemctl", "enable", destination.name])
     return destination
@@ -878,6 +888,15 @@ def _require_firewall_mode(mode: str) -> str:
     return mode
 
 
+def _require_firewall_choice(layout: ReleaseLayout, mode: str) -> None:
+    _require_firewall_mode(mode)
+    if mode == "managed":
+        import node_operator
+        if node_operator.managed(controller_unit_path(layout)):
+            raise ValueError("Dedicated services require administrator-managed firewall rules. "
+                             "Choose external firewall mode in setup.")
+
+
 def _host_memory_bytes() -> int:
     """Return physical host memory used to choose a conservative local profile."""
     try:
@@ -1206,7 +1225,8 @@ def detect_ssh_server_port(environment: dict[str, str] | None = None) -> int:
 
 
 def default_docker_user() -> str:
-    return "" if os.geteuid() == 0 else getpass.getuser()
+    # USER and LOGNAME may still refer to the invoking administrator.
+    return "" if os.geteuid() == 0 else pwd.getpwuid(os.geteuid()).pw_name
 
 
 def _docker_session_pending() -> bool:
@@ -1376,7 +1396,7 @@ def configure_node(
             print(usdb_p2p.selection_report(p2p_updates, reason, bootnodes=bootnodes), file=sys.stderr)
     if bitcoin_p2p not in {"private", "public"}:
         raise ValueError("bitcoin P2P mode must be private or public")
-    _require_firewall_mode(firewall_mode)
+    _require_firewall_choice(layout, firewall_mode)
     _require_port("operator SSH port", ssh_port)
     bitcoin_profile, bitcoin_resources = resolve_bitcoin_resource_profile(
         bitcoin_resource_profile if resource_management == "manual" else DEFAULT_BITCOIN_RESOURCE_PROFILE
@@ -1790,12 +1810,17 @@ def setup_node(
         input_fn=input_fn,
         output=output,
     )
-    manage_firewall = _prompt_yes_no(
-        "Manage this host firewall with the bundled UFW profile",
-        default=False,
-        input_fn=input_fn,
-        output=output,
-    )
+    import node_operator
+    if node_operator.managed(controller_unit_path(layout)):
+        print("Dedicated operator: the administrator manages the host firewall externally.", file=output)
+        manage_firewall = False
+    else:
+        manage_firewall = _prompt_yes_no(
+            "Manage this host firewall with the bundled UFW profile",
+            default=False,
+            input_fn=input_fn,
+            output=output,
+        )
     firewall_mode = "managed" if manage_firewall else "external"
     ssh_port = detect_ssh_server_port()
     if manage_firewall:
@@ -1933,7 +1958,7 @@ def set_role(
 def set_firewall_mode(layout: ReleaseLayout, mode: str) -> None:
     if not layout.node_env.is_file():
         raise ValueError("node is not configured; run 'usdb-node setup' first")
-    _require_firewall_mode(mode)
+    _require_firewall_choice(layout, mode)
     original = layout.node_env.read_text(encoding="utf-8")
     updated = upsert_env(original, {"USDB_FIREWALL_MODE": mode})
     try:
@@ -2485,6 +2510,8 @@ def prepare_host(
         raise HostSessionRefreshRequired(docker_user)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("host prerequisites failed; run 'usdb-node host install' explicitly")
+    if docker_user:
+        print(f"WARNING: Docker group access for {docker_user} grants root-level privileges.", file=output)
     if not _prompt_yes_no(
         "Host prerequisites failed; install supported packages now",
         default=False,
@@ -6246,7 +6273,7 @@ def build_parser() -> argparse.ArgumentParser:
         "prepare-host",
         help="Check host prerequisites and offer explicit installation when needed",
     )
-    prepare_host_parser.add_argument("--docker-user", default=default_docker_user(), help="operator account needing Docker access (default: current login user)")
+    prepare_host_parser.add_argument("--docker-user", help="Docker account (default: usdb for new installations, existing node operator for upgrades)")
     prepare_host_parser.add_argument(
         "--docker-mirror", choices=("auto", "official", "tuna"), default="auto",
         help="Docker CE source: auto retries official then falls back to Tsinghua; explicit sources disable fallback",
@@ -6256,7 +6283,7 @@ def build_parser() -> argparse.ArgumentParser:
     host_actions = host.add_subparsers(dest="host_action", required=True)
     for action in ("check", "install"):
         host_action = host_actions.add_parser(action, help="Read-only prerequisite checks" if action == "check" else "Install supported host prerequisites")
-        host_action.add_argument("--docker-user", default=default_docker_user(), help="operator account needing Docker access (default: current login user)")
+        host_action.add_argument("--docker-user", help="Docker account (check uses the effective account, new installs use usdb)")
         if action == "install":
             host_action.add_argument(
                 "--docker-mirror", choices=("auto", "official", "tuna"), default="auto",
@@ -6665,6 +6692,15 @@ def _execute_command(layout: ReleaseLayout, args: argparse.Namespace) -> int:
         editing = args.command == "setup" and (layout.node_env.exists() or layout.node_env.is_symlink())
         if not editing and (args.resource_mode or "auto") == "auto" and args.bitcoin_profile is not None:
             raise ValueError("--bitcoin-profile requires --resource-mode manual; automatic mode manages all Bitcoin phases")
+    if args.command in {"prepare-host", "host"} and args.docker_user is None:
+        import node_operator
+        current = default_docker_user()
+        checking = getattr(args, "host_action", None) == "check"
+        existing = layout.node_env.is_file() or node_operator.configured(Path.home())
+        args.docker_user = current if existing or checking else node_operator.OPERATOR
+        if args.docker_user != current and args.command == "prepare-host":
+            raise ValueError("Fresh installations use usdb. Run the release installer from an administrator "
+                             "login, then sudo -iu usdb. For a manual installation specify --docker-user explicitly.")
     if args.command == "prepare-host":
         prepare_host(layout, docker_user=args.docker_user, docker_mirror=args.docker_mirror)
         if _warn_pending_docker_session():
@@ -6973,6 +7009,9 @@ def main() -> int:
             return node_top.show(args.kit_root, args.node_env, sys.modules[__name__], watch=args.watch,
                                  json_output=args.json, include_all=args.include_all, refresh_secs=args.refresh_secs)
         layout = load_release_layout(args.kit_root, args.node_env)
+        if args.command in {"setup", "configure"}:
+            import node_operator
+            node_operator.require_operator(layout, controller_unit_path(layout))
         operation = _operation_name(args)
         operation_context = (
             node_operation_lock(layout, operation) if operation is not None else nullcontext()

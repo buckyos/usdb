@@ -88,6 +88,55 @@ class InstallUsdbNodeTests(unittest.TestCase):
             env={**os.environ, "HOME": str(self.home)},
         )
 
+    def test_release_bound_handoff_rechecks_archive_and_installs_only_in_operator_home(self):
+        # Stub only the OS login boundary. Run the actual publish and guidance
+        # functions in a clean second shell, using file:// assets and no sudo.
+        operator = self.root / "operator"
+        operator.mkdir()
+        script = INSTALLER.read_text()
+        start = script.index('helper="$kit/')
+        end = script.index('log "Installing as usdb', start)
+        script = script[:start] + "switch=()\n" + script[end:]
+        script = script.replace('  [[ "$(id -un)" == usdb && "$(id -u)" != 0 ]]', '  [[ "$USER" == usdb ]]')
+        script = script.replace("print(pwd.getpwuid(os.geteuid()).pw_dir)", f'print("{operator}")')
+        archive = self.assets / f"{RELEASE_ID}-node-kit.tar.gz"
+        manifest = self.assets / "usdb-release-manifest.json"
+        args = ["--release-id", RELEASE_ID, "--release-base-url", self.assets.as_uri(),
+                "--expected-node-kit-sha256", hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "--expected-manifest-sha256", hashlib.sha256(manifest.read_bytes()).hexdigest()]
+        for corrupt in (True, False):
+            candidate = script.replace('  cat > "$temporary/$archive"', '  cat > "$temporary/$archive"; echo bad >> "$temporary/$archive"') if corrupt else script
+            result = subprocess.run(["bash", "-c", candidate, "installer", *args],
+                                    env={**os.environ, "HOME": str(self.home)}, capture_output=True, text=True)
+            self.assertFalse((self.home / ".local").exists())
+            launcher = operator / ".local/bin/usdb-node"
+            if corrupt:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Release-bound checksum mismatch", result.stderr)
+                self.assertFalse(launcher.exists())
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(launcher.is_file())
+                self.assertIn("sudo -iu usdb", result.stdout)
+                self.assertIn(str(operator / ".config/usdb"), result.stdout)
+
+    def test_unbound_entrypoint_never_runs_dedicated_provisioning(self):
+        result = subprocess.run(["bash", str(INSTALLER), "--release-id", RELEASE_ID,
+                                 "--release-base-url", self.assets.as_uri(), "--yes-prepare-usdb"],
+                                env={**os.environ, "HOME": str(self.home)}, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("release-bound installer", result.stderr)
+        self.assertNotIn("Downloading", result.stderr)
+        self.assertFalse((self.home / ".local").exists())
+
+    def test_explicit_current_keeps_standard_paths_without_provisioning(self):
+        result = subprocess.run(["bash", str(INSTALLER), "--release-id", RELEASE_ID,
+                                 "--release-base-url", self.assets.as_uri(), "--operator", "current"],
+                                env={**os.environ, "HOME": str(self.home)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / ".local/bin/usdb-node").is_file())
+        self.assertIn("Keeping current operator", result.stderr)
+
     def test_installs_and_reuses_an_identical_immutable_release(self) -> None:
         first = self.install()
         self.assertEqual(first.returncode, 0, first.stderr)

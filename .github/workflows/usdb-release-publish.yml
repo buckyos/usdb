@@ -450,6 +450,11 @@ jobs:
           bash <(curl -fL ${release_base}/${RELEASE_INSTALLER})
           \`\`\`
 
+          For a fresh host, use an administrator login and review the dedicated
+          \`usdb\` account, Docker access and network-specific systemd permissions.
+          Continue under \`sudo -iu usdb\`. Existing deployments keep their operator.
+          See [operator selection](${handbook_base}/node/install.md#选择运行账号).
+
           Download progress and installation stages are displayed in the terminal.
           The release-bound entrypoint handles internal download timeouts, retries
           and checksum verification automatically.

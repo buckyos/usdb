@@ -1,6 +1,7 @@
 """Check actionable controller status independently of node runtime readiness."""
 
 from contextlib import redirect_stdout
+import fcntl
 import io
 import json
 import os
@@ -17,6 +18,39 @@ from common.controller_status import ControllerStatusFixture
 
 
 class ControllerStatusTests(unittest.TestCase):
+    def test_startup_guidance_depends_on_live_controller_and_preserves_recovery(self):
+        with ControllerStatusFixture() as f:
+            for state in ("STARTING", "READY_TO_START", "SNAPSHOT_INCOMPLETE", "PREPARATION_REQUIRED"):
+                for active in ("active", "activating", "reloading"):
+                    f.properties.update(ActiveState=active)
+                    report = f.report(state)
+                    self.assertEqual(report["overall_state"], state)
+                    self.assertEqual(report["up"]["mode"], "observe")
+                    self.assertEqual(report["next_actions"], ["usdb-node status --watch", "usdb-node controller logs --follow"])
+                f.properties.update(ActiveState="inactive")
+                self.assertEqual(f.report(state)["next_actions"][0], "usdb-node up")
+            for active in ("failed", "deactivating", "unknown"):
+                f.properties.update(ActiveState=active)
+                self.assertNotIn("usdb-node up", f.report("STARTING")["next_actions"])
+            f.properties.update(ActiveState="active")
+            self.assertIn("usdb-node doctor", f.report("DEGRADED")["next_actions"])
+            self.assertIn("usdb-node up --activate-release", f.report("ACTIVATION_REQUIRED")["next_actions"])
+            f.run.side_effect = subprocess.TimeoutExpired("systemctl", 5)
+            self.assertEqual(f.report("STARTING")["next_actions"], ["usdb-node controller status"])
+
+    def test_foreground_up_requires_a_live_lock_and_status_never_creates_one(self):
+        with ControllerStatusFixture() as f:
+            f.unit.unlink()
+            lock = f.layout.node_env.parent / ".usdb-node-operation.lock"
+            f.report("STARTING")
+            self.assertFalse(lock.exists())
+            with lock.open("w") as stream:
+                stream.write('{"operation":"up"}')
+                stream.flush()
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                self.assertEqual(f.report("STARTING")["next_actions"], ["usdb-node status --watch", "usdb-node logs"])
+            self.assertIn("usdb-node up", f.report("STARTING")["next_actions"])
+
     def test_autostart_notice_uses_read_only_evidence_and_keeps_installed_options(self):
         with ControllerStatusFixture() as fixture:
             fixture.write_unit(sync_timeout_secs=456, pull=False)

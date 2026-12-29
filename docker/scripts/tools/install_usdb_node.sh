@@ -6,6 +6,8 @@ usage() {
 Usage: install_usdb_node.sh --release-id <usdb-testnet-vN-rN> [options]
 
 Options:
+  --operator current         Keep a manual or nonstandard installation under this account
+  --yes-prepare-usdb         Approve dedicated host preparation without a prompt
   --repository <owner/name>  GitHub repository (default: buckyos/usdb)
   --release-base-url <url>   Override the release asset base URL (mirrors/testing)
   --install-root <path>      Release install root (default: ~/.local/share/usdb/releases)
@@ -14,6 +16,11 @@ Options:
                             Require the release-bound manifest digest
   --expected-node-kit-sha256 <sha256>
                             Require the release-bound node-kit digest
+
+Fresh standard release installs use a dedicated usdb account. An administrator
+confirms account creation, Docker access (root-level control), prerequisites
+and per-network systemd permissions. Existing operators keep their own HOME.
+Explicit --bin-dir or --install-root retains current-account installation.
 
 The installer downloads one immutable release manifest and node kit, verifies
 their canonical SHA-256 files, and installs no secrets or node data.
@@ -27,6 +34,8 @@ log() {
   printf '[usdb-install] %s\n' "$*" >&2
 }
 
+operator=auto
+approved=no
 release_id=""
 repository="buckyos/usdb"
 release_base_url=""
@@ -37,6 +46,15 @@ expected_node_kit_sha256=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --operator)
+      [[ "${2:-}" == current ]] || { echo "Expected --operator current" >&2; exit 1; }
+      operator=current
+      shift 2
+      ;;
+    --yes-prepare-usdb)
+      approved=yes
+      shift
+      ;;
     --release-id)
       release_id="${2:?missing --release-id value}"
       shift 2
@@ -50,10 +68,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --install-root)
+      operator=current
       install_root="${2:?missing --install-root value}"
       shift 2
       ;;
     --bin-dir)
+      operator=current
       bin_dir="${2:?missing --bin-dir value}"
       shift 2
       ;;
@@ -91,6 +111,10 @@ for expected_digest in "$expected_manifest_sha256" "$expected_node_kit_sha256"; 
     exit 1
   }
 done
+if [[ "$operator" == auto && ( -z "$expected_node_kit_sha256" || -z "$expected_manifest_sha256" ) ]]; then
+  echo "Dedicated installation requires the release-bound installer. Use --operator current for manual installation." >&2
+  exit 1
+fi
 for command in curl sha256sum tar python3; do
   command -v "$command" >/dev/null 2>&1 || {
     echo "Required command is not installed: $command" >&2
@@ -106,8 +130,12 @@ base_url="${base_url%/}"
 archive="${release_id}-node-kit.tar.gz"
 
 log "Installing ${release_id}; download progress shows bytes, speed and elapsed/remaining time."
-mkdir -p "$install_root" "$bin_dir"
-temporary="$(mktemp -d "${install_root}/.${release_id}.install.XXXXXX")"
+if [[ "$operator" == current ]]; then
+  mkdir -p "$install_root" "$bin_dir"
+  temporary="$(mktemp -d "${install_root}/.${release_id}.install.XXXXXX")"
+else
+  temporary="$(mktemp -d "/tmp/.${release_id}.install.XXXXXX")"
+fi
 cleanup() {
   rm -rf "$temporary"
 }
@@ -185,8 +213,9 @@ download "${archive}.sha256"
 log "[4/5] Verifying node kit SHA-256, checking archive paths and unpacking"
 verify_checksum "$archive"
 verify_release_bound_checksum "$archive" "$expected_node_kit_sha256"
-mkdir "${temporary}/unpacked"
-python3 - "${temporary}/${archive}" "${temporary}/unpacked" <<'PY'
+unpack_kit() {
+  mkdir "${temporary}/unpacked"
+  python3 -IB - "${temporary}/${archive}" "${temporary}/unpacked" <<'PY'
 import pathlib
 import sys
 import tarfile
@@ -209,46 +238,109 @@ with tarfile.open(archive, "r:gz") as source:
         seen.add(member.name)
     source.extractall(destination)
 PY
-kit="${temporary}/unpacked/usdb-node-kit"
-[[ -x "${kit}/docker/scripts/tools/usdb_node.py" ]] || {
-  echo "Node kit is missing its executable usdb-node controller" >&2
-  exit 1
-}
-cmp "$temporary/usdb-release-manifest.json" \
-  "$kit/release/usdb-release-manifest.json" >/dev/null || {
-  echo "Node kit manifest does not match the published release manifest" >&2
-  exit 1
-}
-
-log "[5/5] Installing verified node kit and launcher"
-if [[ -e "$release_dir" ]]; then
-  if [[ ! -f "$release_dir/release/usdb-release-manifest.json" ]] || \
-    ! cmp "$temporary/usdb-release-manifest.json" \
-      "$release_dir/release/usdb-release-manifest.json" >/dev/null; then
-    echo "Refusing to replace existing release directory: $release_dir" >&2
+  kit="${temporary}/unpacked/usdb-node-kit"
+  [[ -x "${kit}/docker/scripts/tools/usdb_node.py" ]] || {
+    echo "Node kit is missing its executable usdb-node controller" >&2
+    exit 1
+  }
+  if [[ -n "${1:-}" ]]; then
+    cp "$kit/release/usdb-release-manifest.json" "$temporary/usdb-release-manifest.json"
+    verify_release_bound_checksum usdb-release-manifest.json "$1"
+  elif ! cmp "$temporary/usdb-release-manifest.json" "$kit/release/usdb-release-manifest.json" >/dev/null; then
+    echo "Node kit manifest does not match the published release manifest" >&2
     exit 1
   fi
-  echo "Release is already installed: $release_dir"
-else
-  mv "$kit" "$release_dir"
-  echo "Installed immutable USDB node kit: $release_dir"
+}
+
+publish_kit() {
+  mkdir -p "$install_root" "$bin_dir"
+  if [[ -L "$release_dir" ]]; then
+    echo "Refusing to replace linked release directory: $release_dir" >&2
+    exit 1
+  fi
+  if [[ -e "$release_dir" ]]; then
+    if [[ ! -f "$release_dir/release/usdb-release-manifest.json" ]] || \
+      ! cmp "$temporary/usdb-release-manifest.json" \
+        "$release_dir/release/usdb-release-manifest.json" >/dev/null; then
+      echo "Refusing to replace existing release directory: $release_dir" >&2
+      exit 1
+    fi
+    echo "Release is already installed: $release_dir"
+  else
+    mv -T "$kit" "$release_dir"
+    echo "Installed immutable USDB node kit: $release_dir"
+  fi
+
+  launcher="${bin_dir}/usdb-node"
+  if [[ -e "$launcher" && ! -L "$launcher" ]]; then
+    echo "Refusing to replace non-symlink launcher: $launcher" >&2
+    exit 1
+  fi
+  ln -sfnT "${release_dir}/docker/scripts/tools/usdb_node.py" "$launcher"
+  echo "Installed launcher: $launcher"
+  echo "Tool selected: ${release_id}. Existing node configuration and running service images were not activated or changed."
+  # Advice is read-only and optional: an unreadable old configuration must not
+  # turn a successfully installed immutable kit into an installation failure.
+  echo
+  if ! python3 -B "${release_dir}/docker/scripts/tools/node_install_guidance.py" \
+    --kit-root "$release_dir" --bin-dir "$bin_dir"; then
+    echo "Tool installation succeeded; deployment advice could not be completed."
+    echo "Inspect local configuration before setup or activation: usdb-node upgrade-plan"
+  fi
+  echo
+  echo "The installer does not run these commands automatically."
+}
+
+unpack_kit
+log "[5/5] Installing verified node kit and launcher"
+helper="$kit/docker/scripts/tools/node_operator.py"
+if [[ "$operator" == auto ]]; then
+  operator="$(python3 -IB "$helper" "$release_id" "$approved" select)"
+fi
+if [[ "$operator" == current ]]; then
+  log "Keeping current operator $(id -un) (HOME=$HOME)."
+  publish_kit
+  exit 0
+fi
+[[ "$operator" == usdb ]] || { echo "Unknown USDB operator" >&2; exit 1; }
+
+# Run host preparation from the freshly verified kit, never an existing launcher.
+python3 -IB "$helper" "$release_id" "$approved" prepare
+if [[ "$(id -un)" == usdb ]]; then
+  publish_kit
+  exit 0
 fi
 
-launcher="${bin_dir}/usdb-node"
-if [[ -e "$launcher" && ! -L "$launcher" ]]; then
-  echo "Refusing to replace non-symlink launcher: $launcher" >&2
-  exit 1
+# Pass only the pinned archive through stdin. All writes under the operator's
+# home (including extracting, symlinking and running guidance) happen as usdb.
+if [[ "$(id -u)" == 0 ]]; then
+  switch=(/usr/sbin/runuser -u usdb --)
+else
+  switch=(/usr/bin/sudo -H -u usdb --)
 fi
-ln -sfn "${release_dir}/docker/scripts/tools/usdb_node.py" "$launcher"
-echo "Installed launcher: $launcher"
-echo "Tool selected: ${release_id}. Existing node configuration and running service images were not activated or changed."
-# Advice is read-only and optional: an unreadable old configuration must not
-# turn a successfully installed immutable kit into an installation failure.
-echo
-if ! python3 -B "${release_dir}/docker/scripts/tools/node_install_guidance.py" \
-  --kit-root "$release_dir" --bin-dir "$bin_dir"; then
-  echo "Tool installation succeeded; deployment advice could not be completed."
-  echo "Inspect local configuration before setup or activation: usdb-node upgrade-plan"
-fi
-echo
-echo "The installer does not run these commands automatically."
+log "Installing as usdb."
+receive_kit() {
+  set -euo pipefail
+  release_id="$1"
+  archive="${release_id}-node-kit.tar.gz"
+  [[ "$(id -un)" == usdb && "$(id -u)" != 0 ]] || { echo "Invalid usdb login" >&2; exit 1; }
+  HOME="$(python3 -IB -c 'import os,pwd; print(pwd.getpwuid(os.geteuid()).pw_dir)')"
+  export HOME
+  cd "$HOME"
+  echo "Node operator: $(id -un) (UID $(id -u), HOME=$HOME)"
+  echo "Run the following commands in the operator shell: sudo -iu usdb"
+  install_root="$HOME/.local/share/usdb/releases"
+  release_dir="$install_root/$release_id"
+  bin_dir="$HOME/.local/bin"
+  mkdir -p "$install_root"
+  temporary="$(mktemp -d "${install_root}/.${release_id}.install.XXXXXX")"
+  trap cleanup EXIT
+  cat > "$temporary/$archive"
+  verify_release_bound_checksum "$archive" "$2"
+  unpack_kit "$3"
+  publish_kit
+}
+"${switch[@]}" /usr/bin/env -i USER=usdb LOGNAME=usdb \
+  PATH=/usr/local/bin:/usr/bin:/bin /bin/bash -c \
+  "$(declare -f cleanup verify_release_bound_checksum unpack_kit publish_kit receive_kit); receive_kit \"\$@\"" \
+  usdb-install "$release_id" "$expected_node_kit_sha256" "$expected_manifest_sha256" < "$temporary/$archive"

@@ -1,7 +1,7 @@
-"""Narrow, bundle-scoped authorization for unattended UFW status inspection.
+"""Narrow, bundle-scoped authorization for unattended UFW and systemd operations.
 
 The privileged installer is invoked with normal operator sudo authentication.
-Only the distro-owned UFW status command is granted passwordless execution;
+Only literal distro-owned commands are granted passwordless execution;
 neither this helper nor a release/user-writable script is authorized by sudoers.
 """
 
@@ -18,6 +18,7 @@ import tempfile
 SUDOERS_DIR = Path("/etc/sudoers.d")
 UFW = Path("/usr/sbin/ufw")
 VISUDO = Path("/usr/sbin/visudo")
+SYSTEMCTL = Path("/usr/bin/systemctl")
 INSPECTION_REQUIRED = 78
 
 
@@ -41,6 +42,27 @@ def rule_content(bundle: str, user: str) -> str:
             f"{user} ALL=(root) NOPASSWD: NOSETENV: {UFW} status verbose\n")
 
 
+def service_rule_path(bundle: str, uid: int) -> Path:
+    rule_path(bundle, uid)
+    return SUDOERS_DIR / f"usdb-services-{bundle}-u{uid}"
+
+
+def service_rule_content(bundle: str, user: str) -> str:
+    """No shell, unit installation, daemon reload, arbitrary arguments or other services."""
+    rule_path(bundle, 0)
+    if user != "usdb":
+        raise ValueError("Service delegation requires the dedicated usdb account")
+    lines = [f"# Managed by usdb-node: dedicated operator for {bundle}"]
+    for service in ("bootstrap", "monitor"):
+        verbs = ["enable", "disable", "disable --now", "reset-failed", "start --no-block", "stop"]
+        if service == "monitor":
+            verbs.extend(["start", "restart"])
+        for verb in verbs:
+            unit = f"usdb-node-{service}-{bundle}.service"
+            lines.append(f"{user} ALL=(root) NOPASSWD: NOSETENV: {SYSTEMCTL} {verb} {unit}")
+    return "\n".join(lines) + "\n"
+
+
 def _secure(path: Path) -> None:
     """Reject paths whose executable or parent directories can be replaced by users."""
     for entry in (path, *path.parents):
@@ -49,9 +71,9 @@ def _secure(path: Path) -> None:
             raise ValueError(f"Expected a root-owned path without group/other write access: {entry}")
 
 
-def installed_rule(bundle: str, uid: int) -> Path | None:
+def installed_rule(bundle: str, uid: int, *, services=False) -> Path | None:
     """Inspect only our exact rule; customized or linked policy needs manual review."""
-    path = rule_path(bundle, uid)
+    path = service_rule_path(bundle, uid) if services else rule_path(bundle, uid)
     if not SUDOERS_DIR.exists():
         return None
     _secure(SUDOERS_DIR)
@@ -62,13 +84,13 @@ def installed_rule(bundle: str, uid: int) -> Path | None:
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"Firewall permission must be a regular file without symbolic/hard links: {path}")
+        raise ValueError(f"Permission must be a regular file without symbolic/hard links: {path}")
     _secure(path)
-    expected = rule_content(bundle, pwd.getpwuid(uid).pw_name)
+    expected = (service_rule_content if services else rule_content)(bundle, pwd.getpwuid(uid).pw_name)
     with path.open() as source:
         content = source.read(4096)
     if content != expected:
-        raise ValueError(f"Customized firewall permission requires manual review: {path}")
+        raise ValueError(f"Customized permission requires manual review: {path}")
     return path
 
 
@@ -81,25 +103,25 @@ def _validate_policy(path: Path | None = None) -> None:
         raise ValueError("Sudo policy validation failed; inspect it with sudo visudo -c")
 
 
-def install_rule(bundle: str, user: str) -> None:
+def install_rule(bundle: str, user: str, *, services=False) -> None:
     """Atomically install a syntax-checked rule; leave existing custom policy untouched."""
     if os.geteuid() != 0:
-        raise ValueError("Firewall permission installation requires root")
+        raise ValueError("Permission installation requires root")
     account = pwd.getpwnam(user)
-    destination = rule_path(bundle, account.pw_uid)
-    content = rule_content(bundle, user)
+    destination = (service_rule_path if services else rule_path)(bundle, account.pw_uid)
+    content = (service_rule_content if services else rule_content)(bundle, user)
     if account.pw_uid == 0:
         return
-    for executable in (UFW, VISUDO):
+    for executable in (SYSTEMCTL if services else UFW, VISUDO):
         _secure(executable.resolve(strict=True))
         _secure(executable.parent)
     _secure(SUDOERS_DIR)
-    existing = installed_rule(bundle, account.pw_uid)
+    existing = installed_rule(bundle, account.pw_uid, services=services)
     _validate_policy()
     if existing:
         return
     # Dotted temporary names are ignored by sudoers' includedir parser.
-    descriptor, name = tempfile.mkstemp(prefix=".usdb-ufw-", dir=SUDOERS_DIR)
+    descriptor, name = tempfile.mkstemp(prefix=".usdb-rule-", dir=SUDOERS_DIR)
     temporary = Path(name)
     installed = False
     try:

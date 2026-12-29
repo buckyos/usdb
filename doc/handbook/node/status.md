@@ -12,6 +12,8 @@ usdb-node status
 
 先读 `Overall`，再读失败检查项及 `Next actions`。命令只有在 `READY` 时返回退出码 0；正在同步或等待入网时的非零退出码，不单独代表服务崩溃。
 
+新版会把核心服务的就绪状态与当前启动任务分开判断。`STARTING` 可能表示部分容器已运行、其余服务正在等上游，也可能是上次启动中断。控制器运行中或前台 `up` 持锁时，先看 `usdb-node status --watch`。后台进度停滞时再用 `usdb-node controller logs --follow`。控制器失败、正在停止或无法查明状态时，按提示查看日志或状态。控制器已停止且没有正在执行的启动任务时，才按提示执行 `usdb-node up`。是否开机自启单独显示。
+
 包含网络身份展示改进的工具，会在 `status` 中显示网络名称、`Chain ID`、节点角色、完整 genesis 哈希、P2P network ID 和 Bitcoin 数据来源。例如 `Network: usdb-testnet-v0 | Chain ID: 202608250 | Role: full`。新版分组面板默认保留网络名称、Chain ID 和角色，完整身份使用 `status --details` 或 `status --watch --details` 查看。这些信息来自当前 release 的网络配置，链 RPC 尚未启动时也能核对；它们不替代实际运行与入网检查。
 
 `Bitcoin source: btc-mainnet` 表示本网络使用 Bitcoin 主网数据，不表示 USDB 本身是主网。`Role: full` 是普通同步验证节点；是否实际挖矿仍看 `Mining` 状态。连接其他节点前，应确认双方 USDB 网络名称、Chain ID 和 genesis 一致。
@@ -20,8 +22,8 @@ usdb-node status
 | --- | --- | --- |
 | `UNCONFIGURED` | 当前账号下还没有本网络配置 | 新节点按安装流程配置；已有节点先确认账号和配置路径 |
 | `ACTIVATION_REQUIRED` | 新装工具与现有配置中的版本还未完成切换 | 按[升级步骤](maintenance.md#升级节点)处理 |
-| `READY_TO_START` | 配置具备启动条件，节点尚未运行 | 执行 `usdb-node up` |
-| `PREPARATION_REQUIRED` | 身份检查需要的 chain 镜像尚未缓存，原身份尚未核验 | 执行 `usdb-node up`；下载后严格核验身份，通过才启动服务 |
+| `READY_TO_START` | 配置具备启动条件，节点尚未运行 | 没有启动任务时执行 `usdb-node up` |
+| `PREPARATION_REQUIRED` | 身份检查需要的 chain 镜像尚未缓存，原身份尚未核验 | 没有启动任务时执行 `usdb-node up`；下载后严格核验身份，通过才启动服务 |
 | `STARTING` | 正在启动、同步或等待依赖 | 观察进度；有具体失败时查日志 |
 | `AWAITING_PEERS` | 数据服务已运行，入网条件尚未满足 | 查看 `usdb-node peers status` |
 | `READY` | 当前节点核心运行和入网检查通过 | 日常观察；不等于本机已挖到区块或公共 Explorer 已可用 |

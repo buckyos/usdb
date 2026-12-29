@@ -137,8 +137,13 @@ def render(kit_root, bin_dir):
                   "Select the original data root during setup to reuse compatible datasets; then run doctor and up.",
                   "down alone leaves autostart enabled. Before reboot, complete setup: it checks and disables supported old autostart sharing data."]
     else:
+        user = node.default_docker_user()
+        prepare = "usdb-node prepare-host"
+        if user != "usdb":
+            prepare += " --docker-user " + shlex.quote(user)
+            lines.append(f"Manual installation under {user or 'root'}. Review Docker privileges before continuing.")
         lines += ["Deployment: node setup required (no standard node configuration found)", "Next steps:",
-                  "  usdb-node prepare-host", "  usdb-node setup", "  usdb-node doctor", "  usdb-node up", "  usdb-node status",
+                  "  " + prepare, "  usdb-node setup", "  usdb-node doctor", "  usdb-node up", "  usdb-node status",
                   "If Docker group membership changes, log out and back in before continuing.",
                   "Retained data may still exist: select its original Host data root during setup.",
                   "Use setup --no-controller only for intentional foreground or non-systemd operation.",

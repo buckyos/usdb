@@ -85,6 +85,7 @@ def plan(home, bundle, backup, purge=False, unit_dir=Path("/etc/systemd/system")
         if target in selected and target.path.exists() and not target.link:
             core.check_mounts(target.path)
     return dict(schema_version=SCHEMA, hostname=socket.gethostname(), operator_uid=home.stat().st_uid,
+                service_permission=str(node_firewall.service_rule_path(bundle, home.stat().st_uid)),
                 firewall_permission=str(node_firewall.rule_path(bundle, home.stat().st_uid)),
                 home=str(home), bundle=bundle, data_root=str(base.root), env_path=str(base.env_path),
                 env_sha256=base.env_sha256, purge_data=purge, keep_bitcoin=keep_bitcoin,
@@ -104,6 +105,8 @@ def show(value, backup):
     print("\nRemove after execution confirmation:")
     for item in value["targets"]:
         print(f"  {item['key']}: {item['path']}" + (" (not present at planning)" if item["identity"] is None else ""))
+    if value.get("service_permission"):
+        print(f"  service-permission: {value['service_permission']} (if present; verified during privileged execution)")
     if value.get("firewall_permission"):
         print(f"  firewall-inspection-permission: {value['firewall_permission']} (if present; verified during privileged execution)")
     if value["retained"]:
@@ -189,13 +192,18 @@ def check_stopped(value, *, deleting=None, allow_enabled=False, inspect_install_
     return pending
 
 
+def permissions(value):
+    """Resolve only verified per-account rules listed in this uninstall plan."""
+    for field, key in (("firewall_permission", "firewall-permission"), ("service_permission", "service-permission")):
+        if value.get(field):
+            permission = node_firewall.installed_rule(value["bundle"], value["operator_uid"], services=field == "service_permission")
+            if permission:
+                yield key, permission
+
+
 def private_sources(value):
     """Keep unknown files, wallets and identities; exclude only known large rebuildable DBs."""
-    sources = []
-    if value.get("firewall_permission"):
-        permission = node_firewall.installed_rule(value["bundle"], value["operator_uid"])
-        if permission:
-            sources.append(("firewall-permission", permission))
+    sources = list(permissions(value))
     for item in value["targets"]:
         root = Path(item["path"])
         key = item["key"]
@@ -247,6 +255,11 @@ class Session:
         self.plan = self.state["plan"]
         core.require(self.plan["schema_version"] == SCHEMA and self.plan["hostname"] == socket.gethostname(), "Uninstall session belongs to a different host or version")
         core.require(os.geteuid() in {0, self.plan["operator_uid"]}, "Run uninstall as the original operator")
+        service = self.plan.get("service_permission")
+        if service:
+            core.require(service == str(node_firewall.service_rule_path(self.plan["bundle"], self.plan["operator_uid"])),
+                         "Unexpected service permission path in uninstall plan")
+            core.require(not core.overlap(root, Path(service)), "Uninstall backup overlaps service permission")
         permission = self.plan.get("firewall_permission")
         if permission:
             core.require(permission == str(node_firewall.rule_path(self.plan["bundle"], self.plan["operator_uid"])),
@@ -338,8 +351,7 @@ class Session:
         core.require(sys.stdin.isatty() and sys.stdout.isatty(), "Uninstall execution requires an interactive terminal; no --yes or piped confirmation is supported")
         check_targets(self.plan)
         pending = check_stopped(self.plan, allow_enabled=True)
-        if self.plan.get("firewall_permission"):
-            node_firewall.installed_rule(self.plan["bundle"], self.plan["operator_uid"])
+        list(permissions(self.plan))
         show(self.plan, self.root)
         if pending:
             print("\nAutostart to disable after confirmation: " + ", ".join(pending))
@@ -371,14 +383,12 @@ class Session:
                 core.acquire_locks(Path(item["path"]), locks)
             self.backup()
             self.disable_autostart()
-            if self.plan.get("firewall_permission"):
-                permission = node_firewall.installed_rule(self.plan["bundle"], self.plan["operator_uid"])
-                if permission:
-                    self.backup(only=permission)
-                    self.event("delete_started", permission)
-                    permission.unlink()
-                    core.sync_dir(permission.parent)
-                    self.event("deleted", permission)
+            for _, permission in permissions(self.plan):
+                self.backup(only=permission)
+                self.event("delete_started", permission)
+                permission.unlink()
+                core.sync_dir(permission.parent)
+                self.event("deleted", permission)
             for item in core.containers():
                 if core.selected_container(runtime_plan(self.plan), item):
                     check_stopped(self.plan)

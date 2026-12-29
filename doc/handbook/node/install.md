@@ -8,13 +8,13 @@
 
 ## 1. 确认安装输入
 
-准备好满足环境要求的机器、普通运维账号和可写的数据盘。包含默认 Seed 功能的发布包会提供同网入网地址；旧版本或自定义入口需要向网络运维方取得 Seed。整个过程保持使用这个账号。
+准备好满足环境要求的机器、管理员终端和已挂载的数据盘。包含默认 Seed 功能的发布包会提供同网入网地址；旧版本或自定义入口需要向网络运维方取得 Seed。
 
 从[测试网资料](../networks/testnet.md)取得指定安装版本及其 Release 页面。该版本应明确支持本页的启动方式，并已解决首次配置问题。
 
 ## 2. 下载并安装节点工具
 
-打开第 1 步选定的 Release 页面，找到 **Release-bound installer**，复制其中的完整命令，在节点的普通运维账号下执行即可。
+打开第 1 步选定的 Release 页面，找到 **Release-bound installer**，复制其中的完整命令。新版标准新装使用管理员终端，旧版本及已有部署使用原运维账号。
 
 例如，使用 [r33 Release](https://github.com/buckyos/usdb/releases/tag/usdb-testnet-v0-r33) 的入口，一行即可执行，并显示最外层脚本的下载进度：
 
@@ -32,14 +32,30 @@ bash <(curl -fL https://github.com/buckyos/usdb/releases/download/usdb-testnet-v
 
 **r33 及此前的安装器内部仍是静默下载。** 上面的命令能显示第一层安装脚本下载，但后续完整阶段提示需使用包含改进的新 release；仅将旧命令中的 `-fsSL` 换成 `-fL` 不会改变旧安装器内部行为。
 
-安装器提示安装成功后，在当前终端执行：
+### 选择运行账号
+
+包含专用账号支持的 Release 在校验完成后自动选择运行账号。旧版安装器仍使用当前账号，执行上面的历史版本示例前请先确认该版本的部署方式。
+
+- **标准新装**由管理员运行发布页命令。检查即将创建或复用的 `usdb`、UID、HOME 及授权范围。Docker 组拥有主机级控制权。确认后才准备依赖、授权和预置 systemd 服务。默认拒绝，非交互部署经审阅后可追加 `--yes-prepare-usdb`。
+- **原账号升级**由原账号运行。安装器检查当前 HOME 的标准配置、未完成升级记录和系统服务归属。旧部署不自动迁移。新版专用服务需要更新监控版本时，由管理员重新运行发布入口。安装器保留现有自启状态和运行中的进程。
+- **手动部署**可显式传 `--operator current`。指定 `--install-root` 或 `--bin-dir` 也保留当前账号模式。多账号、定制服务、非标准路径或只有前台进程时，请先核对原配置。安装器不会搜索其他普通用户的私有目录或修改数据盘权限。
+
+新装后先进入专用账号的登录环境，再执行安装器给出的节点命令。
+
+```bash
+sudo -iu usdb
+id
+echo "$HOME"
+```
+
+确认当前用户和 HOME 与安装结果一致。已有部署在原账号下继续执行。
 
 ```bash
 export PATH="${HOME}/.local/bin:${PATH}"
 usdb-node --help
 ```
 
-**完成标志**：能看到 `usdb-node` 命令帮助。此时只安装了节点工具，还没有生成节点配置或启动同步。若新登录终端找不到命令，见[命令找不到](../troubleshooting/README.md#找不到-usdb-node-命令)。
+**完成标志**：能看到 `usdb-node` 命令帮助。此时还没有生成节点配置或启动同步。专用服务会在首次 `setup` 后启用自启。若新登录终端找不到命令，见[命令找不到](../troubleshooting/README.md#找不到-usdb-node-命令)。
 
 包含版本查询功能的新版工具，安装后还可执行 `usdb-node version` 确认发布号与安装路径，不必先完成 setup。输出含义见[查看安装版本](maintenance.md#查看安装版本)。
 
@@ -49,7 +65,7 @@ usdb-node --help
 包含安装建议分流的版本，会读取当前账号的本地配置，只展示适用的后续操作：无标准配置时提示首次设置；
 已有目标网络或其他网络配置时提示 `upgrade-plan`；发现未完成升级时优先显示原操作的恢复预览。
 多个旧网络优先同类网络，再按 vN 数值选择最新候选，同时显示其他来源的 `--node-env` 选择命令。
-探测不查询运行服务、不执行这些命令；配置读取失败不会撤销已成功的工具安装，应先按提示检查配置。
+安装后的建议只读取本地配置，不会执行所列命令。配置读取失败不会撤销已成功的工具安装，应先按提示检查配置。
 
 ## 3. 准备主机软件
 
@@ -57,11 +73,11 @@ usdb-node --help
 usdb-node prepare-host
 ```
 
-工具先检查依赖和 Docker 权限；有缺失时才询问是否安装。需要主机权限时按提示使用 sudo。安装有冲突或失败时，先处理报错，再继续。
+专用账号下这一步用于复检依赖和 Docker 权限。检查未通过时，回到管理员终端处理报错。旧部署可以按提示从原运维账号执行安装。
 
 首次准备主机时，如果工具刚把账号加入 Docker 组，**当前终端仍保留登录时的旧权限**。这时安装和账号授权可能已经完成，但还不能在这个终端继续启动节点。新版会显示 `DOCKER_SESSION_REFRESH_REQUIRED`，暂停操作；旧版可能同时显示 `FAIL Docker access` 和 `PASS Docker user`，含义相同。
 
-推荐退出 SSH，使用原来的 SSH 命令、以同一账号重新连接，再执行：
+专用账号退出旧 shell 后重新执行 `sudo -iu usdb`，其他账号重新登录后执行以下命令。
 
 ```bash
 export PATH="${HOME}/.local/bin:${PATH}"
@@ -95,11 +111,11 @@ usdb-node setup
 | `Provide full Explorer support` | 普通节点选 `n`；专用查询节点应在首次同步前另行规划 |
 | `Enable local minting backend`（包含此改进的版本） | 默认 `n`；选 `y` 使用 Ord 推荐配置并提前开启 Bitcoin txindex，检查基础节点之外至少 **300 GiB** 的额外空间。全新数据部署时总容量和可用空间均需 **1.5 TiB + 300 GiB**；参见[机器要求](requirements.md#启用-ord-时的额外资源) |
 | `Accept inbound Bitcoin peers` | 默认 `n`，不影响 Bitcoin 出站同步 |
-| `Manage this host firewall ... UFW` | 已有云或主机规则选 `n`；需要工具管理 UFW 时选 `y`，并确认实际 SSH 服务端口 |
+| `Manage this host firewall ... UFW` | 专用账号使用外部防火墙，由管理员维护。旧账号有 UFW 管理权限时可选 `y` 并确认 SSH 服务端口 |
 | 原生启动提示 | 显示 `Native AssumeUTXO bootstrap`，无需选择旧 BH 快照或填写下载地址 |
 | `Write this node configuration` | 核对目录、角色及网络暴露后确认写入 |
 
-工具会生成私有凭据、保存配置，并安装后台启动管理服务。sudo 提示要求当前运维账号的密码。首次部署采用默认后台方式，不使用 `--no-controller`。
+工具会生成私有凭据、保存配置，并启用后台管理服务。专用账号只获得本网络 bootstrap 和 monitor 两个单元的指定 systemctl 操作权限。该授权不包括修改服务定义、管理防火墙、执行需要 root 的离线升级或卸载。旧部署保留原有 sudo 流程。
 
 包含配置总览功能的版本，完成向导后可用 `usdb-node config` 查看全部已保存选项，或用 `config --json` 导出脱敏结果。
 查看配置无需重新执行 setup；命令区别见[查看已保存的配置](maintenance.md#查看已保存的配置)。

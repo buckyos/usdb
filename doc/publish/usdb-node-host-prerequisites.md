@@ -54,7 +54,7 @@ usdb-node host install
 ```
 
 `prepare-host` 先运行只读检查，仅在失败时询问是否安装。`host check/install` 是无人值守和故障排查入口；
-非 root 运行时默认检查当前用户的 Docker group membership。底层实现仍是 node kit 内的
+`host check` 按进程实际账号检查 Docker 访问，`host install` 新装默认指定 `usdb`，已有配置继续使用原操作账号。底层实现仍是 node kit 内的
 `docker/scripts/tools/prepare_usdb_host.sh`。
 
 源码 checkout 或 node kit 尚不可用时，可以直接执行底层只读检查：
@@ -128,30 +128,19 @@ Docker 官方公钥 SHA-256；公钥不匹配时立即停止，不自动接受�
 
 ## 4. 全新机器引导
 
-完全空白机器可能尚未安装 Git/curl，不能先 clone 仓库。应从发布协调机传入 candidate revision
-中的脚本：
+标准新装请在管理员终端执行发布页的版本绑定安装器。主机需先具备 bash、curl、Python 3、coreutils、tar、sudo、visudo、runuser 和运行中的 systemd。确认专用账号和权限范围后，安装器创建或复用 `usdb`，按需准备 Docker，使用新会话验证实际访问，并预置未启用的系统服务。数据盘由管理员单独准备，安装器不递归修改已有目录权限。
 
 ```bash
-scp docker/scripts/tools/prepare_usdb_host.sh root@<node-ip>:/tmp/
-ssh root@<node-ip> 'chmod 0755 /tmp/prepare_usdb_host.sh'
+sudo -iu usdb
+id
+usdb-node host check
 ```
 
-创建专用运行用户并安装：
+控制器和监控服务固定以 `usdb` 身份运行。每个网络的 `/etc/sudoers.d/usdb-services-<bundle>-u<uid>` 只允许指定的 systemctl 命令。授权不包含任意可执行脚本、写入单元或重新加载系统配置。卸载执行阶段会验证并备份对应规则。删除账号和回收 Docker 组权限由管理员单独处理。
 
-```bash
-ssh root@<node-ip>
-id usdb >/dev/null 2>&1 || useradd --create-home --shell /bin/bash usdb
-/tmp/prepare_usdb_host.sh install --docker-user usdb
-```
+离线准备时可先由管理员创建 `usdb`，再执行已核验的 `prepare_usdb_host.sh install --docker-user usdb`。这一步只准备依赖和 Docker 访问，仍需运行发布入口安装工具及服务权限。原账号升级、自定义目录和 `--operator current` 的兼容行为见[安装手册](../handbook/node/install.md#选择运行账号)。
 
-退出当前 SSH session，以 `usdb` 重新登录，然后复检：
-
-```bash
-/tmp/prepare_usdb_host.sh check --docker-user usdb
-```
-
-`usdb` 是推荐的专用账号名称，也可以使用 `bucky` 等已有普通账号；`usdb-node prepare-host`
-默认使用当前用户。加入 Docker 组只会更新账号配置，已经打开的终端不会自动获得该组权限。
+加入 Docker 组只会更新账号配置，已经打开的终端不会自动获得该组权限。
 `prepare-host` 和 `setup` 完成时会检查当前进程的实际用户组；账号已加入但当前终端尚未生效时，
 会显示 `WARN Docker session`。此时 `doctor` 仍会失败，并明确提示 Docker 组权限尚未生效。
 

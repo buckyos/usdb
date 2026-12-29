@@ -524,6 +524,11 @@ install_docker_packages() {
 }
 
 install_host() {
+  if [[ -n "${docker_user}" ]]; then
+    [[ "${docker_user}" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*[$]?$ ]] || fail "Invalid Docker user: ${docker_user}"
+    id "${docker_user}" >/dev/null 2>&1 || fail "Docker user does not exist: ${docker_user}"
+    echo "WARNING: granting Docker access to ${docker_user} grants root-level privileges." >&2
+  fi
   check_platform
   install_distribution_supported || fail \
     "automatic install supports Ubuntu 22.04/24.04/26.04 and Debian 12/13; use check after manual installation"
@@ -553,7 +558,6 @@ install_host() {
   fi
 
   if [[ -n "${docker_user}" ]]; then
-    id "${docker_user}" >/dev/null 2>&1 || fail "Docker user does not exist: ${docker_user}"
     if ! getent group docker >/dev/null 2>&1; then
       run_root groupadd docker
     fi
@@ -561,7 +565,6 @@ install_host() {
       run_root usermod -aG docker "${docker_user}"
       echo "Added ${docker_user} to the docker group. Start a new login session before deployment."
     fi
-    echo "WARNING: docker-group membership grants root-level privileges."
   fi
 
   check_host 1
