@@ -26,12 +26,38 @@ jobs:
     steps:
       - name: Check out usdb
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: 3.13.7
           check-latest: false
+
+      - name: Review release-note coverage for this change
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # Exclude the synthetic PR merge commit and commits added only to the base branch.
+          if ! base=$(git merge-base "$BASE_SHA" "$HEAD_SHA"); then
+            echo "::warning::No common base for release-note review. Check the full range before tagging."
+            exit 0
+          fi
+          # Push boundaries can split a change across runs. Only Candidate knows the release range.
+          if report=$(python3 -B docker/scripts/tools/release_notes.py audit-fragments --range "$base" "$HEAD_SHA"); then
+            printf '### USDB release notes for this change\n\n~~~text\n%s\n~~~\n' "$report" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$report" == *'WARNING:'* ]]; then
+              echo "::warning::Review missing Release-Note trailers or fragments in the job summary."
+            fi
+          else
+            echo "::warning::Release-note range review failed. Check the full range before tagging."
+          fi
 
       - name: Check release image source review scope
         if: startsWith(github.ref, 'refs/tags/usdb-mainnet-')

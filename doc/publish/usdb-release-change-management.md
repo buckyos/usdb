@@ -47,9 +47,9 @@ Release-Note: none
 
 `Release-Note: none` 不得与真实 change ID 混用。
 
-首版的 commit coverage 是 report-only。缺少 trailer 不会让 Candidate 失败，但会在 Candidate summary、
-`release-changes.json` 和 Release 正文中列为 `unclassified`，发布 review 必须逐项确认。等三仓开发流程
-稳定后，再把“每个 commit 必须 classified 或 exempt”升级为阻断门禁。
+提交覆盖率只作报告。缺少 trailer 不会让 Candidate 失败。Candidate 摘要和 Release 正文会显示
+未分类计数，完整清单在 `release-changes.json` 和 `release-changes.md` 中，发布前应逐项确认。
+Go 的 `sync-lock` 自动生成的纯依赖锁提交使用 `Release-Note: none`，依赖本身的变化由对应仓库记录。
 
 ## 3. Candidate 生成过程
 
@@ -146,8 +146,23 @@ python3 docker/scripts/tools/release_notes.py validate-fragments \
   --repository-root .
 ```
 
-完整跨仓输出由 Candidate workflow 生成，因为它需要当前 manifest、上一版已发布 manifest 和三个冻结
-revision。工具的纯单元测试为：
+USDB Fast 会在 PR 和推送到 master 时检查本次变更范围，漏写 trailer 或找不到对应 fragment 时会提示。
+PR 使用共同祖先到分支头的提交，排除 GitHub 临时合并提交。不同批次或不同仓库提交的条目可能不在
+本次范围内，单次提示需要结合完整发版范围复核。
+
+打标签前，在 USDB 根目录运行以下命令。将示例标签替换为**同一网络代次最近一个已发布版本**。
+只有标签、构建失败或仍为草稿的版本不能作为基线。
+
+```bash
+python3 docker/scripts/tools/release_notes.py audit-fragments --since-release usdb-testnet-v1-r28
+```
+
+工具只读取本地三个并排仓库，使用上版 USDB 和 Go 的同名标签，校验 Go 标签内的依赖锁并取出
+SourceDAO 起点，分别检查到各仓库 HEAD。它不联网确认发布状态，未提交内容会提示并排除。
+缺失标记和未匹配 ID 只报告。无效范围、修改旧条目或新增 ID 跨仓重名会使本地检查失败。
+补录漏项时，新增 fragment 并在摘要注明原生效版本，引用原提交。补录不会改写历史版本的提交分类。
+
+完整的兼容性比较仍由 Candidate 根据前后 manifest 和冻结 revision 生成。可运行以下测试。
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 \

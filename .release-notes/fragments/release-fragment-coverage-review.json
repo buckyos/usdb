@@ -1,0 +1,14 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "release-fragment-coverage-review",
+  "type": "internal",
+  "scopes": ["release", "testing"],
+  "summary": "Review release-note coverage in USDB Fast CI and across all three repositories before tagging",
+  "details": [
+    "Fast CI reports missing release-note trailers and unmatched change IDs in the current USDB push or pull request. The local audit uses the selected previous release tags and the SourceDAO revision pinned by the previous Go tag.",
+    "The release coordinator marks new lock-only commits as maintenance. Candidate still checks the full frozen ranges and reports unclassified commits without enforcing coverage."
+  ],
+  "operator_actions": [],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": false},
+  "references": []
+}

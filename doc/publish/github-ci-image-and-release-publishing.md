@@ -93,6 +93,10 @@ release tag 必须满足：
 ```bash
 cd /path/to/go-ethereum
 
+# 检查三仓提交与变更条目。示例仅在 r28 已发布后使用，按实际上一版替换。
+python3 ../usdb/docker/scripts/tools/release_notes.py audit-fragments \
+  --repository-root ../usdb --since-release usdb-testnet-v1-r28
+
 # 预检，不修改 lock。
 python3 scripts/usdb/prepare_release.py sync-lock
 

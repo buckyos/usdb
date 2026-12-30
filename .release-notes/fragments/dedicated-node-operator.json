@@ -1,0 +1,16 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "dedicated-node-operator",
+  "type": "changed",
+  "scopes": ["deployment", "node-runtime"],
+  "summary": "Since testnet-v1-r28, new Linux installations default to the usdb account and upgrades retain the existing operator",
+  "details": [
+    "The installer shows the proposed usdb account and privileges before preparing Docker access and managed systemd services. Docker group membership grants host-level control.",
+    "Existing installations keep their operator, data ownership and autostart settings. Installing the toolkit does not switch the running service images."
+  ],
+  "operator_actions": [
+    "For a new installation, run the installer as an administrator, review the proposed permissions and use the usdb login for node commands. For an existing node, start the upgrade as its current operator."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": false},
+  "references": ["https://github.com/buckyos/usdb/commit/a9e469d0ac3fb1051b125f236d84d5f8e9d3324e"]
+}

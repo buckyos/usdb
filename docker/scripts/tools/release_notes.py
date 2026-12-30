@@ -548,6 +548,24 @@ def build_release_changes(
             "previous revisions require a previous manifest",
         )
 
+    fragments, repository_records = collect_inventory(repositories)
+    manifest_changes = _manifest_changes(previous_manifest, manifest)
+    return {
+        "schema_version": RELEASE_CHANGES_SCHEMA_VERSION,
+        "release_id": release_id,
+        "previous_release": previous_release,
+        "manifest_sha256": sha256_file(manifest_path),
+        "coverage_enforced": False,
+        "compatibility": _compatibility_summary(fragments, manifest_changes),
+        "changes": fragments,
+        "repositories": repository_records,
+    }
+
+
+def collect_inventory(
+    repositories: list[RepositorySpec],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Use the same frozen Git ranges for pre-tag review and Candidate generation."""
     fragments: list[dict[str, Any]] = []
     for spec in sorted(repositories, key=lambda item: item.key):
         fragments.extend(_load_range_fragments(spec))
@@ -579,17 +597,64 @@ def build_release_changes(
             "commits": commits,
         }
 
-    manifest_changes = _manifest_changes(previous_manifest, manifest)
-    return {
-        "schema_version": RELEASE_CHANGES_SCHEMA_VERSION,
-        "release_id": release_id,
-        "previous_release": previous_release,
-        "manifest_sha256": sha256_file(manifest_path),
-        "coverage_enforced": False,
-        "compatibility": _compatibility_summary(fragments, manifest_changes),
-        "changes": fragments,
-        "repositories": repository_records,
-    }
+    return fragments, repository_records
+
+
+def _audit_workspace(usdb: Path, previous_release: str) -> list[RepositorySpec]:
+    """Use the previous release's two tags and the SourceDAO pin in its Go tag."""
+    from release_candidate_resolver import resolve_locked_revisions
+
+    release_lineage(previous_release)
+    go = usdb.parent / "go-ethereum"
+    source = usdb.parent / "SourceDAO"
+    tag = f"refs/tags/{previous_release}^{{commit}}"
+    previous_usdb = _run_git(usdb, "rev-parse", "--verify", tag).strip()
+    previous_go = _run_git(go, "rev-parse", "--verify", tag).strip()
+    lock_path = f"{previous_go}:scripts/usdb/ci-revisions.json"
+    lock = load_json_bytes(_run_git(go, "show", lock_path).encode(), lock_path)
+    previous_source = resolve_locked_revisions(lock, previous_usdb, previous_go)
+    # Proposed heads may legitimately be newer than today's Go lock before sync-lock.
+    specs = []
+    for key, slug, path, base in (
+        ("usdb", "buckyos/usdb", usdb, previous_usdb),
+        ("go_ethereum", "buckyos/go-ethereum", go, previous_go),
+        ("source_dao", "buckyos/SourceDAO", source, previous_source),
+    ):
+        require(path.is_dir(), f"missing workspace repository: {path}")
+        head = _run_git(path, "rev-parse", "--verify", "HEAD").strip()
+        if _run_git(path, "status", "--porcelain"):
+            print(f"WARNING: {slug} has uncommitted changes excluded from this audit.")
+        specs.append(RepositorySpec(key, slug, path, base, head))
+    return specs
+
+
+def audit_fragments(repositories: list[RepositorySpec]) -> None:
+    """Report gaps in committed ranges without making coverage a release gate."""
+    for spec in repositories:
+        _validate_repository_spec(spec)
+    fragments, records = collect_inventory(repositories)
+    known = {fragment["change_id"] for fragment in fragments}
+    referenced: set[str] = set()
+    for record in records.values():
+        counts = record["coverage"]
+        print(
+            f"{record['repository']} {record['previous_revision'][:12]}..{record['current_revision'][:12]} "
+            f"({counts['classified']} classified, {counts['exempt']} exempt, "
+            f"{counts['unclassified']} unclassified)"
+        )
+        for commit in record["commits"]:
+            notes = commit["release_notes"]
+            referenced.update(notes)
+            if commit["classification"] == "unclassified":
+                missing = sorted(set(notes) - known)
+                reason = "missing Release-Note trailer"
+                if missing:
+                    reason = "no matching fragment in range for " + json.dumps(missing)
+                print(f"WARNING: {commit['revision'][:12]} {reason}")
+    for change_id in sorted(known):
+        suffix = "" if change_id in referenced else " (no trailer in range)"
+        print(f"Fragment: {change_id}{suffix}")
+    print("Coverage is report-only. Review missing notes and use Release-Note: none for maintenance.")
 
 
 def _display_value(value: Any) -> str:
@@ -990,6 +1055,17 @@ def build_parser() -> argparse.ArgumentParser:
     validate_fragments = subparsers.add_parser("validate-fragments")
     validate_fragments.add_argument("--repository-root", type=Path, required=True)
 
+    audit = subparsers.add_parser(
+        "audit-fragments", help="review committed release-note coverage before tagging"
+    )
+    audit.add_argument("--repository-root", type=Path, default=Path.cwd(), help="USDB checkout")
+    scope = audit.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--since-release", help="last published release tag for all three sibling repositories")
+    scope.add_argument(
+        "--range", nargs=2, metavar=("BASE_SHA", "HEAD_SHA"),
+        help="single USDB range for Fast CI, using full commit SHAs",
+    )
+
     generate = subparsers.add_parser("generate")
     generate.add_argument("--release-id", required=True)
     generate.add_argument("--manifest", type=Path, required=True)
@@ -1021,6 +1097,14 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.command == "validate-fragments":
         validate_fragment_directory(args.repository_root.resolve())
+        return 0
+    if args.command == "audit-fragments":
+        root = args.repository_root.resolve()
+        if args.range:
+            repositories = [RepositorySpec("usdb", "buckyos/usdb", root, *args.range)]
+        else:
+            repositories = _audit_workspace(root, args.since_release)
+        audit_fragments(repositories)
         return 0
     if args.command == "generate":
         repositories = [_parse_repository_spec(values) for values in args.repository]

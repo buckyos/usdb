@@ -79,3 +79,21 @@ Validate current fragments locally with:
 python3 docker/scripts/tools/release_notes.py validate-fragments \
   --repository-root .
 ```
+
+USDB Fast reports coverage for each PR and push to master. A single push may
+omit a fragment added earlier in the release or owned by another repository.
+Before tagging, run the full review from the USDB checkout with all three
+sibling repositories present. Replace the example with the last **published**
+release for the same network generation. An unused or failed tag is not a
+release boundary.
+
+```bash
+python3 docker/scripts/tools/release_notes.py audit-fragments \
+  --since-release usdb-testnet-v1-r28
+```
+
+The review reads committed changes through each local HEAD. It checks the
+previous USDB and Go tags against the tagged lock, which also identifies the
+previous SourceDAO revision. It does not fetch, edit commits or check GitHub
+publication status. Missing trailers and unmatched IDs are advisory. A bad
+range, invalid fragment or duplicate ID fails the local audit.

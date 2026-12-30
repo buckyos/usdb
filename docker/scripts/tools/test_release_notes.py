@@ -234,6 +234,72 @@ class ReleaseNotesTests(unittest.TestCase):
         output.write_bytes(RELEASE_NOTES.canonical_json(result))
         RELEASE_NOTES.validate_release_changes(RELEASE_NOTES.load_json(output), current_manifest, "usdb-testnet-v0-r12")
 
+    def audit(self, path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", str(MODULE_PATH), "audit-fragments", *arguments],
+            cwd=path, text=True, capture_output=True,
+        )
+
+    def test_range_audit_reports_gaps_without_enforcing_coverage(self) -> None:
+        repository, base = self.init_repository("usdb")
+        self.git(repository, "commit", "-q", "--allow-empty", "-m", "Missing trailer")
+        self.write_fragment(repository, self.fragment("present"))
+        self.git(repository, "add", ".release-notes")
+        self.git(repository, "commit", "-q", "-m", "Partial coverage", "-m",
+                 "Release-Note: present\nRelease-Note: outside-range")
+        self.git(repository, "commit", "-q", "--allow-empty", "-m", "Maintenance",
+                 "-m", "Release-Note: none")
+        head = self.git(repository, "rev-parse", "HEAD").strip()
+        self.write_fragment(repository, self.fragment("outside-range"))
+        result = self.audit(repository, "--range", base, head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 classified, 1 exempt, 2 unclassified", result.stdout)
+        self.assertIn("missing Release-Note trailer", result.stdout)
+        self.assertIn('no matching fragment in range for ["outside-range"]', result.stdout)
+        self.assertIn("Fragment: present", result.stdout)
+        self.assertNotIn("Fragment: outside-range", result.stdout)
+        self.assertNotEqual(self.audit(repository, "--range", head, base).returncode, 0)
+
+    def test_workspace_review_uses_tagged_lock_and_cross_repo_ids(self) -> None:
+        usdb, base = self.init_repository("usdb")
+        go, _ = self.init_repository("go-ethereum")
+        source, source_base = self.init_repository("SourceDAO")
+        tag = "usdb-testnet-v1-r28"
+        self.git(usdb, "tag", "-a", tag, "-m", "USDB baseline")
+        lock = go / "scripts/usdb/ci-revisions.json"
+        lock.parent.mkdir(parents=True)
+        lock.write_text(json.dumps({
+            "schema_version": "usdb-ci-revisions:v2",
+            "coordinator": {"directory": "go-ethereum", "repository": "buckyos/go-ethereum"},
+            "dependencies": {
+                "usdb": {"directory": "usdb", "repository": "buckyos/usdb", "revision": base},
+                "source_dao": {"directory": "SourceDAO", "repository": "buckyos/SourceDAO",
+                               "revision": source_base},
+            },
+            "toolchains": {},
+        }), encoding="utf-8")
+        self.git(go, "add", "scripts")
+        self.git(go, "commit", "-q", "-m", "Pin previous inputs")
+        self.git(go, "tag", "-a", tag, "-m", "Go baseline")
+        lock.write_text("uncommitted lock", encoding="utf-8")
+        self.write_fragment(usdb, self.fragment("shared"))
+        self.git(usdb, "add", ".release-notes")
+        self.git(usdb, "commit", "-q", "-m", "Document behavior", "-m", "Release-Note: shared")
+        self.git(source, "commit", "-q", "--allow-empty", "-m", "Use shared contract",
+                 "-m", "Release-Note: shared")
+        result = self.audit(usdb, "--since-release", tag)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("buckyos/go-ethereum has uncommitted changes", result.stdout)
+        self.assertIn("buckyos/SourceDAO " + source_base[:12], result.stdout)
+        self.assertEqual(result.stdout.count("1 classified, 0 exempt, 0 unclassified"), 2)
+        self.assertEqual(result.stdout.count("Fragment: shared"), 1)
+        self.write_fragment(source, self.fragment("shared"))
+        self.git(source, "add", ".release-notes")
+        self.git(source, "commit", "-q", "-m", "Duplicate shared fragment")
+        duplicate = self.audit(usdb, "--since-release", tag)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn("unique across repositories", duplicate.stderr)
+
     def test_generate_normalizes_historical_commit_subjects(self) -> None:
         specs, previous_manifest, current_manifest = self.repository_fixture()
         go_spec = next(spec for spec in specs if spec.key == "go_ethereum")

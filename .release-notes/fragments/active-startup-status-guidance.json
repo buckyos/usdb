@@ -1,0 +1,14 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "active-startup-status-guidance",
+  "type": "fixed",
+  "scopes": ["node-runtime"],
+  "summary": "Since testnet-v1-r28, usdb-node status recommends watching an active startup and avoids redundant up prompts",
+  "details": [
+    "When the bootstrap controller is running or an up operation holds the node lock, automatic startup advice points to status or logs. A stale lock record alone cannot suppress recovery guidance.",
+    "During shutdown the CLI recommends waiting. Failed or unverified controllers receive inspection guidance. These suggestions do not change node readiness or mining checks."
+  ],
+  "operator_actions": [],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": false},
+  "references": ["https://github.com/buckyos/usdb/commit/a9e469d0ac3fb1051b125f236d84d5f8e9d3324e"]
+}
