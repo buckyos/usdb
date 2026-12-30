@@ -12,6 +12,7 @@ import time
 
 import usdb_node as node
 import bitcoin_startup_progress
+from node_resource_metrics import CHECKPOINT
 from bitcoin_import_progress import read_import_progress, timestamp
 from bitcoin_release import UTXO_SIZE
 
@@ -463,6 +464,27 @@ def _chain_wait_detail(core, loader, readiness):
     return details[0] if details else "Upstream ready; waiting for controller to start USDB chain"
 
 
+INDEX_PROBES = (("balance_history", "balance-history", "data-status"),
+                ("usdb_indexer", "usdb-indexer", "indexer-status"))
+
+
+def _independent_progress(layout, env, services, checkpoint=None):
+    """Keep the original readiness timestamps even when Core takes a long time to respond."""
+    reports, completed = {}, {}
+    for component, service, action in INDEX_PROBES:
+        result = node._read_service_readiness(layout, "run_testnet_runtime.sh", [action], service)
+        reports[service] = result
+        completed[service] = node._indexed_service_component(
+            component, services.get(service), *result, "waiting for native service startup")
+        if checkpoint:
+            checkpoint(list(completed.values()))
+    chain = node._chain_component(layout, env, services.get("usdb-chain"))
+    if checkpoint:
+        chain["runtime"] = node.node_observation.runtime(services.get("usdb-chain"))
+        checkpoint([*completed.values(), chain])
+    return reports, completed, chain
+
+
 def collect_native_progress(layout, *, controller_state: str | None = None) -> dict:
     """Expose import/replay plus independent Core foreground/background observations."""
     env = node.read_env(layout.node_env)
@@ -473,6 +495,9 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
         services = {}
         services_available = False
     btc_service = services.get("btc-node")
+    checkpoint = CHECKPOINT.get()
+    # Monitor checkpoints must survive a slow Core read. Keep the standalone CLI Core-first.
+    independent = _independent_progress(layout, env, services, checkpoint) if checkpoint else None
     not_started = services_available and (btc_service is None or (
         btc_service.get("state") == "created" and not node._container_start_failed(btc_service)))
     try:
@@ -617,11 +642,11 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
         bitcoin.pop("display_state", None)
         bitcoin.pop("observation_unavailable", None)
     components.append(bitcoin)
-    readiness_reports = {}
-    for component, service, action in (("balance_history", "balance-history", "data-status"), ("usdb_indexer", "usdb-indexer", "indexer-status")):
-        readiness, error = node._read_service_readiness(layout, "run_testnet_runtime.sh", [action], service)
-        readiness_reports[service] = (readiness, error)
-        item = node._indexed_service_component(component, services.get(service), readiness, error, "waiting for native service startup")
+    readiness_reports, indexed, chain = independent or _independent_progress(layout, env, services)
+    for component, service, _ in INDEX_PROBES:
+        readiness, _ = readiness_reports[service]
+        item = indexed[service]
+        evidence = item["readiness"]
         if component == "usdb_indexer" and item.get("progress_phase") == "waiting_for_upstream":
             item["upstream_baseline_height"] = int(env["USDB_GENESIS_BLOCK_HEIGHT"])
         if component == "balance_history" and not readiness and services.get(service, {}).get("state") == "running":
@@ -647,18 +672,20 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
                 base=int(env["BH_ASSUMEUTXO_BASE_HEIGHT"]), origin=int(env["USDB_GENESIS_BLOCK_HEIGHT"]),
                 stable_lag=node.btc_registry_stable_lag_blocks(layout.network_identity["btc_activation_registry_id"]),
                 max_height=int(env.get("BH_SYNC_MAX_SYNC_BLOCK_HEIGHT", 0xFFFFFFFF)))
-        item["readiness"] = node.node_observation.readiness(readiness)
+        item["readiness"] = evidence
         if startup and item["state"] == "WAITING" and services.get(service) is None:
             item["detail"] = ("Waiting for Bitcoin Core initialization before native service startup" if component == "balance_history"
                               else "Waiting for balance-history after Bitcoin Core initialization")
         components.append(item)
-    chain = node._chain_component(layout, env, services.get("usdb-chain"))
     waiting_details = (_chain_wait_details(core, loader, readiness_reports, startup)
                        if chain["state"] == "WAITING" and services.get("usdb-chain") is None else None)
     gate = node._chain_startup_gate_component(services)
     if gate and (gate["state"] == "FAILED" or chain["state"] not in {"FAILED", "BLOCKED"}):
         chain.update(gate)
     components.append(chain)
+    if checkpoint:
+        bitcoin["runtime"] = node.node_observation.runtime(btc_service)
+        checkpoint(components)
     resources, resource_waiting = node._resource_progress(layout, env, services, components)
     if waiting_details is not None and gate is None and chain["state"] in {"WAITING", "STARTING"}:
         # Managed restart annotations must not hide the upstream gate still pending.
@@ -671,7 +698,8 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
         overall = "BLOCKED"
     elif overall == "READY" and resource_waiting:
         overall = "STARTING"
-    mining, overall = node._mining_progress(layout, services, chain, components, overall)
+    mining, overall = node._mining_progress(layout, services, chain, components, overall,
+                                           native_sample=(core, readiness_reports["balance-history"]))
     observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for item in components:
         service = services.get({"bitcoin": "btc-node", "balance_history": "balance-history", "usdb_indexer": "usdb-indexer", "usdb_chain": "usdb-chain"}.get(item["id"]), {})

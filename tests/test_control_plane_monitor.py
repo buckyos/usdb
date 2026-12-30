@@ -25,6 +25,29 @@ class PrivateMonitorTests(unittest.TestCase):
         self.resources = mock.patch.object(monitor.ResourceCollector, "sample", return_value={"status": "unavailable"}).start()
         self.addCleanup(mock.patch.stopall)
 
+    def test_exhausted_round_keeps_completed_height_before_supervisor_kill(self):
+        import node_resource_metrics as metrics
+
+        def slow(layout):
+            metrics.CHECKPOINT.get()([dict(id="usdb_chain", current=42, unit="blocks", state="READY")])
+            metrics.PROBES.get().append(dict(service="bitcoin", outcome="timeout"))
+            raise ValueError("SECRET")
+
+        self.layout.release_id = "test-r1"
+        with mock.patch.object(node, "collect_node_progress", side_effect=slow), \
+             mock.patch.object(node, "_status_network_identity", return_value={}), \
+             mock.patch.object(monitor.time, "monotonic", return_value=24.6):
+            report = monitor.collect(self.layout, node, include_resources=False, deadline=25, checkpoint=mock.Mock())
+            self.assertFalse(report["observation_available"])
+            self.assertEqual(report["collection"], dict(outcome="timeout", partial=True))
+            self.assertEqual(report["components"][0]["current"], 42)
+            self.assertEqual(report["probes"], [dict(service="bitcoin", outcome="timeout")])
+            self.assertNotIn("SECRET", json.dumps(report))
+            # A different failure with time to spare must not be labelled a timeout.
+            report = monitor.collect(self.layout, node, include_resources=False, deadline=50, checkpoint=mock.Mock())
+            self.assertNotIn("collection", report)
+            self.assertEqual(report["components"], [])
+
     def test_token_label_and_explicit_raw_output_preserve_the_existing_secret(self):
         root = monitor.prepare(self.layout, node)
         token = monitor.read_token(root / "access-token")

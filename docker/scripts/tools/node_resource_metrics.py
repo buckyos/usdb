@@ -15,6 +15,9 @@ import time
 from control_plane_resources import command, now_ms
 
 PROBES = ContextVar("monitor_resource_probes", default=None)
+DEADLINE = ContextVar("monitor_sample_deadline", default=None)
+CHECKPOINT = ContextVar("monitor_sample_checkpoint", default=None)
+SERIALIZE_RESERVE_SECS = 0.5
 # The helper runs in the Bitcoin image, which may be older than the host kit.
 BITCOIN_STATUS_METHODS = ("getblockchaininfo", "getnetworkinfo", "getchainstates",
                           "getblockhash", "getblockheader", "getindexinfo")
@@ -25,14 +28,29 @@ PROBE_ACTIONS = {("run_testnet_bitcoin.sh", "progress"): "bitcoin",
 
 
 @contextmanager
-def capture_probes():
+def capture_probes(*, deadline=None, checkpoint=None):
     """Measure existing helper calls, including process overhead, without extra RPCs."""
     values = []
     token = PROBES.set(values)
+    end = DEADLINE.set(deadline)
+    sink = CHECKPOINT.set(checkpoint)
     try:
         yield values
     finally:
+        CHECKPOINT.reset(sink)
+        DEADLINE.reset(end)
         PROBES.reset(token)
+
+
+def remaining(limit):
+    """Limit read-only calls to the parent's monotonic deadline, leaving time to serialize."""
+    deadline = DEADLINE.get()
+    if deadline is None:
+        return limit
+    left = deadline - time.monotonic() - SERIALIZE_RESERVE_SECS
+    if left <= 0:
+        raise TimeoutError("Monitor sample budget exhausted")
+    return min(limit, left)
 
 
 def helper_outcome(result, service):
@@ -83,6 +101,11 @@ def trace_helper(function):
         started, at, outcome = time.monotonic(), now_ms(), "failed"
         diagnostics = {}
         try:
+            if DEADLINE.get() is not None:
+                try:
+                    kwargs["command_timeout_secs"] = remaining(kwargs.get("command_timeout_secs") or 22)
+                except TimeoutError:
+                    raise subprocess.TimeoutExpired(helper, 0) from None
             result = function(layout, helper, arguments, **kwargs)
             outcome = helper_outcome(result, service)
             if service == "bitcoin":
@@ -138,9 +161,15 @@ def trace_chain_rpc(function):
             return function(*args, **kwargs)
         started, at, outcome = time.monotonic(), now_ms(), "failed"
         try:
+            if DEADLINE.get() is not None:
+                kwargs["timeout_secs"] = remaining(kwargs.get("timeout_secs", 3))
             result = function(*args, **kwargs)
             outcome = "ok"
             return result
+        except TimeoutError as error:
+            outcome = "timeout"
+            # Match the chain RPC wrapper's public error contract.
+            raise ValueError("USDB chain RPC timed out during observation") from error
         finally:
             if len(values) < 32:
                 values.append(dict(service="usdb_chain", operation="rpc-batch", started_at_ms=at,

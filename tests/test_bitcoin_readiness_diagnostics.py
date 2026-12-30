@@ -273,6 +273,33 @@ class MiningProbeTests(unittest.TestCase):
                 self.assertEqual([call.kwargs["command_timeout_secs"] for call in probe.call_args_list], expected_timeouts)
                 self.assertLessEqual(now[0], MINING.BITCOIN_PROBE_BUDGET_SECS)
 
+    def test_progress_reuses_this_round_only_while_authorization_still_reads_live_core(self):
+        with MiningFixture() as fixture:
+            fixture.enable()
+            self.assertEqual(fixture.run(), 0)
+            fixture.update_env(SNAPSHOT_MODE="assumeutxo")
+            with mock.patch.object(NATIVE, "core_progress", return_value=failed_rpc()) as probe:
+                for core, bh, expected in (
+                    (READY, fixture.bh_ready, None),
+                    (failed_rpc(), fixture.bh_ready, "BITCOIN_RPC_TIMEOUT"),
+                    (dict(READY, tip_ready=False), fixture.bh_ready, "BITCOIN_NOT_READY"),
+                    (dict(READY, error_kind="identity_or_configuration"), fixture.bh_ready, "BITCOIN_PROBE_FAILED"),
+                    (READY, dict(fixture.bh_ready, blockers=["RollbackInProgress"]), "BALANCE_HISTORY_NOT_READY"),
+                ):
+                    result = NODE._mining_status(fixture.layout, native_sample=(core, (bh, None)))
+                    if expected:
+                        self.assertIn(expected, result["latest_eligibility_error"])
+                        self.assertNotIn("eligibility", result)
+                    else:
+                        self.assertIn("eligibility", result)
+                probe.assert_not_called()
+                result = NODE._mining_status(fixture.layout)
+                self.assertIn("BITCOIN_RPC_TIMEOUT", result["latest_eligibility_error"])
+                self.assertEqual(probe.call_count, 1)
+                with self.assertRaisesRegex(ValueError, "BITCOIN_RPC_TIMEOUT"), redirect_stderr(io.StringIO()):
+                    MINING.validate_start(fixture.layout)
+                self.assertEqual(probe.call_count, 4)
+
     def test_entire_miner_switch_accepts_unfinished_history_and_rechecks_each_stage(self):
         with MiningFixture() as fixture:
             fixture.update_env(SNAPSHOT_MODE="assumeutxo")

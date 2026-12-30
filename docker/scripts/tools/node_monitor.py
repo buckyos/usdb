@@ -203,26 +203,51 @@ def publish_state(layout, node, state, *, store=None):
     publish_report(layout, node, report, store=store)
 
 
+def _last_checkpoint(output):
+    """Ignore a torn final write. A checkpoint is never a successful observation."""
+    size = os.fstat(output.fileno()).st_size
+    if size <= 1024 * 1024:
+        for line in reversed(os.pread(output.fileno(), size, 0).split(b"\n")[:-1]):
+            if len(line) > 256 * 1024:
+                continue
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(value, dict) and value.get("schema_version") == "usdb-console-monitor:v1"
+                    and value.get("overall_state") == "UNAVAILABLE" and value.get("observation_available") is False
+                    and value.get("collection") == dict(outcome="timeout", partial=True)):
+                return value
+    return {**empty_report(), "collection": {"outcome": "timeout"}}
+
+
 def sample(layout, node, timeout, stopped=None, *, incidents_only=False, include_resources=True):
     """Isolate the existing collector; bound both probe time and descendant lifetime."""
     stopped = stopped or threading.Event()
     command = [sys.executable, str(Path(node.__file__).resolve()), "--kit-root", str(layout.kit_root),
                "--node-env", str(layout.node_env), "monitor", "sample"]
+    deadline = time.monotonic() + timeout
     if incidents_only:
         command.append("--incidents-only")
+    else:
+        command.extend(["--sample-deadline", str(deadline)])
     if not include_resources:
         command.append("--without-resources")
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
-        deadline = time.monotonic() + timeout
         try:
             while process.poll() is None:
-                if stopped.wait(min(0.1, max(0, deadline - time.monotonic()))) or time.monotonic() >= deadline:
-                    return {**empty_report(), "collection": {"outcome": "stopped" if stopped.is_set() else "timeout"}}
-            if process.returncode != 0 or output.tell() > 256 * 1024:
+                if stopped.wait(min(0.1, max(0, deadline - time.monotonic()))):
+                    return {**empty_report(), "collection": {"outcome": "stopped"}}
+                if time.monotonic() >= deadline:
+                    return _last_checkpoint(output)
+            if process.returncode != 0 or output.tell() > 1024 * 1024:
                 return empty_report()
             output.seek(0)
-            value = json.loads(output.read(256 * 1024 + 1))
+            lines = output.read().splitlines()
+            if not lines or len(lines[-1]) > 256 * 1024:
+                return empty_report()
+            value = json.loads(lines[-1])
             if not isinstance(value, dict) or value.get("schema_version") != "usdb-console-monitor:v1":
                 return empty_report()
             return value
@@ -273,7 +298,8 @@ def run(layout, node):
                     incident_report = sample(layout, node, min(5, settings["sample_timeout_secs"]), stopped, incidents_only=True)
                     probe_started = time.monotonic()
                     report = sample(layout, node, settings["sample_timeout_secs"], stopped, include_resources=False)
-                    report["collection"] = dict(duration_ms=round((time.monotonic() - probe_started) * 1000),
+                    report["collection"] = dict(report.get("collection", {}),
+                                                duration_ms=round((time.monotonic() - probe_started) * 1000),
                                                 outcome=report.get("collection", {}).get("outcome") or
                                                 ("ok" if report.get("observation_available") else "unavailable"))
                     if stopped.is_set() or store.get("stop_requested"):
@@ -457,6 +483,7 @@ def add_parser(subparsers):
     sample_parser = actions.add_parser("sample", help="Collect one sanitized sample without modifying monitor state")
     sample_parser.add_argument("--incidents-only", action="store_true", help=argparse.SUPPRESS)
     sample_parser.add_argument("--without-resources", action="store_true", help=argparse.SUPPRESS)
+    sample_parser.add_argument("--sample-deadline", type=float, help=argparse.SUPPRESS)
 
 
 def dispatch(args, layout, node):
@@ -474,7 +501,11 @@ def dispatch(args, layout, node):
             value["observations"] = dict(schema_version=node_observation.SCHEMA, status="available", observed_at=node_observation.now(),
                                          services={}, incidents=node_observation.observe_incidents(layout, node))
         else:
-            value = console.collect(layout, node, include_resources=not args.without_resources)
+            def checkpoint(report):
+                print(json.dumps(report, allow_nan=False), flush=True)
+            value = console.collect(layout, node, include_resources=not args.without_resources,
+                                    deadline=args.sample_deadline,
+                                    checkpoint=checkpoint if args.sample_deadline is not None else None)
         print(json.dumps(value, allow_nan=False))
         return
     if action == "configure":

@@ -395,7 +395,17 @@ def bitcoin_check(layout: node.ReleaseLayout, env):
         if not bitcoin or bitcoin.get("ready") is not True:
             raise ValueError("BITCOIN_NOT_READY: full Bitcoin readiness is required")
         return
-    bitcoin = _mining_bitcoin_progress(layout)
+    _require_native_tip(_mining_bitcoin_progress(layout))
+
+
+def _require_native_tip(bitcoin):
+    """Check a single observation without looking up a second tip."""
+    if bitcoin.get("error_kind") == "probe_timeout":
+        raise ValueError("BITCOIN_PROBE_TIMEOUT: Bitcoin status helper timed out")
+    if bitcoin.get("rpc_available") is False or bitcoin.get("error_kind") == "rpc_unavailable":
+        raise ValueError(_bitcoin_rpc_failure(bitcoin)[0])
+    if bitcoin.get("error") or bitcoin.get("error_kind"):
+        raise ValueError("BITCOIN_PROBE_FAILED: invalid native Bitcoin observation")
     # Match native startup: require the verified baseline and current foreground
     # tip; background historical validation and txindex are independent.
     if bitcoin.get("bootstrap_ready") is not True or bitcoin.get("tip_ready") is not True:
@@ -425,10 +435,30 @@ def _committed_query_ready(value, service):
 
 
 def upstream_candidate(layout: node.ReleaseLayout, address, expect_pass=None):
+    """Authorization always starts with a new probe, including on role-switch retries."""
     env = node.read_env(layout.node_env)
     guard_check(layout, env)
     bitcoin_check(layout, env)
     bh, error = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["data-status"], "balance-history")
+    return _resolve_candidate(layout, env, address, expect_pass, bh, error)
+
+
+def _observed_candidate(layout, env, address, native_sample):
+    """Display only. Keep even a failed sample within this call, never across polls."""
+    guard_check(layout, env)
+    if native_sample is None:
+        # Lifecycle status has no progress report. One read is sufficient here;
+        # the longer retry budget belongs to explicit eligibility checks.
+        from assumeutxo_node import core_progress
+        _require_native_tip(core_progress(layout))
+        bh, error = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["data-status"], "balance-history")
+    else:
+        core, (bh, error) = native_sample
+        _require_native_tip(core)
+    return _resolve_candidate(layout, env, address, None, bh, error)
+
+
+def _resolve_candidate(layout, env, address, expect_pass, bh, error):
     if error or not _committed_query_ready(bh, "balance-history"):
         raise ValueError(f"BALANCE_HISTORY_NOT_READY: {error or (bh or {}).get('blockers')}")
     # Retry a moving tip using a wholly fresh selector. A changed reorg epoch
@@ -1021,7 +1051,8 @@ def economics_status(layout: node.ReleaseLayout, chain, candidate):
     return result
 
 
-def observe(layout: node.ReleaseLayout, *, details: bool = False) -> dict[str, Any]:
+def observe(layout: node.ReleaseLayout, *, details: bool = False, native_sample=None,
+            status_only: bool = False) -> dict[str, Any]:
     """Report intent and runtime separately; full-role DISABLED is healthy."""
     report = {"schema_version": SCHEMA, "observed_at": node.datetime.now(node.timezone.utc).isoformat(),
               "state": "WAITING", "applied": False}
@@ -1077,7 +1108,11 @@ def observe(layout: node.ReleaseLayout, *, details: bool = False) -> dict[str, A
                 return report
             report["applied"] = mining is True
             try:
-                report["eligibility"] = upstream_candidate(layout, env["USDB_MINER_ADDRESS"])
+                address = env["USDB_MINER_ADDRESS"]
+                if status_only and env.get("SNAPSHOT_MODE") == "assumeutxo":
+                    report["eligibility"] = _observed_candidate(layout, env, address, native_sample)
+                else:
+                    report["eligibility"] = upstream_candidate(layout, address)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 # Latest qualification is informational here. It is not the historical
                 # qualification of already submitted Go work (for example after remint).

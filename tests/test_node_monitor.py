@@ -506,6 +506,24 @@ else:
             self.assertFalse(value["observation_available"])
             self.assertLess(time.monotonic() - started, 2)
 
+    def test_timeout_keeps_last_complete_checkpoint_but_never_certifies_health(self):
+        with MonitorFixture() as f:
+            script = f.root / "delayed.py"
+            partial = dict(monitor.empty_report(), observed_at_ms=BASE, collection=dict(outcome="timeout", partial=True),
+                           probes=[dict(service="bitcoin", operation="progress", duration_ms=13000, outcome="ok")],
+                           components=[dict(id="usdb_chain", state="READY", current=1234)])
+            script.write_text("import json,sys,time\n"
+                              "assert float(sys.argv[sys.argv.index('--sample-deadline')+1]) > time.monotonic()\n"
+                              f"print(json.dumps({partial!r}), flush=True)\n"
+                              "print('{', end='', flush=True)\ntime.sleep(10)\n")
+            fake = mock.Mock(__file__=str(script))
+            value = monitor.sample(f.layout, fake, 0.5)
+            self.assertEqual(value, partial)
+            rules.evaluate(f.store, value, BASE, f.settings)
+            self.assertFalse(f.store.get("last_observation_available"))
+            script.write_text(f"import json\nprint(json.dumps({partial!r}))\nprint(json.dumps({report()!r}))\n")
+            self.assertEqual(monitor.sample(f.layout, fake, 2), report())
+
     def test_failed_persistence_publishes_failure_and_leaves_existing_history(self):
         import control_plane_monitor as console
         with MonitorFixture() as f:

@@ -48,7 +48,13 @@ usdb-node monitor events --service bitcoin --since 2026-09-25T16:00:00Z --json
 
 资源样本通常每 **10 秒**一次，服务探针仍通常每 **30 秒**一轮，采样命令执行较慢时实际间隔会变长。
 两者时间戳独立：`observation.observed_at_ms` 是探针轮次开始时间，`observation_is_new=false` 表示复用了
-此前探测结果，不能当作新的 RPC 成功。整轮采集被超时终止时，只有整轮耗时/失败信息，不能补出未返回的逐服务探针结果。
+此前探测结果，不能当作新的 RPC 成功。
+
+原生 AssumeUTXO 节点的 monitor 会在同一轮中分段保存已完成的检查。整轮超时时，
+`observation.collection.outcome=timeout`。如有完整写出的阶段结果，另有
+`observation.collection.partial=true`，可查看本轮已返回的组件高度和探针耗时。
+此时 `observation.observation_available=false`，不能据此判定节点就绪或告警恢复。
+如果在第一项返回前超时，则没有可展示的阶段结果。未返回的高度不会从上一轮补齐。
 
 `observation.probes[].outcome` 和分钟汇总中的 `probes.*.outcomes` 区分以下结果：
 
@@ -67,8 +73,11 @@ BH 在原生基线启动期间尚未开放 RPC，此时探针确实可能记录 
 包含慢查询改进的 AssumeUTXO 镜像为一次状态探测分配 **20 秒共享 RPC 预算**。每次读取最多使用剩余时间。
 旧镜像会在第 8 秒中断请求，再用整轮 12 秒预算中的余量重试。Core 正忙时，第二个请求也可能等待同一批工作。
 现在只有遇到暂时性错误且剩余时间足够时，才允许整轮额外重试一次。认证、协议或链身份错误不会重试。
-默认宿主 helper 上限为 22 秒，含 Docker 和进程开销。monitor 的普通服务采集仍共用 25 秒，其他服务很慢或
-自定义上限较小时，整轮仍可能超时。Docker 健康检查也使用新版状态脚本，只检查基线可用性。
+默认宿主 Bitcoin helper 上限为 22 秒，含 Docker 和进程开销。monitor 的普通服务采集共用 25 秒，
+预留 0.5 秒用于写出结果。原生模式先检查 BH、indexer 和 USDB 链，再探测 Bitcoin。各项调用取自身
+上限和剩余预算中的较小值。其他服务响应慢或自定义上限较小时，整轮仍可能超时。
+同一次只读进度查询中的挖矿状态复用本轮 Bitcoin 和 BH 结果，包括失败结果。下一轮会重新采集。
+启动挖矿和切换角色仍执行独立的资格检查。Docker 健康检查也使用新版状态脚本，只检查基线可用性。
 
 前台探测先核对同一轮 `getblockchaininfo` 和 `getchainstates` 的链头哈希，再使用前者的区块时间。
 版本和连接数来自同一次 `getnetworkinfo`。配置 USDB 起点且关闭 txindex 时，正常完整探测从 7 次 RPC

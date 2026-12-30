@@ -299,6 +299,48 @@ class NativeBundleTests(unittest.TestCase):
                     self.assertNotIn("display_state", bitcoin)
                     self.assertEqual(report["overall_state"], "FAILED")
 
+    def test_monitor_checkpoints_independent_heights_and_reuses_native_probe_once(self):
+        import control_plane_monitor
+        import node_resource_metrics
+        from common.bitcoin_readiness import failed_rpc
+        layout = native_kit(self.root)
+        self.configure(layout)
+        services = {name: dict(state="running", health="healthy")
+                    for name in ("btc-node", "balance-history", "usdb-indexer", "usdb-chain")}
+        services["btc-snapshot-bootstrap"] = dict(state="exited", exit_code=0)
+        chain = node._component_progress("usdb_chain", "READY", "SECRET", current=245)
+        chain["head"] = dict(number=245, hash="0x" + "a" * 64)
+        checkpoints = []
+        calls = []
+
+        @node_resource_metrics.trace_helper
+        def helper(layout, script, args, **kwargs):
+            calls.append(args[0])
+            if args[0] == "progress":
+                self.assertEqual([item["current"] for item in checkpoints[-1]["components"]], [982273, 982273, 245])
+                return subprocess.CompletedProcess([], 1, json.dumps(failed_rpc()), "SECRET")
+            ready = dict(service="balance-history" if args[0] == "data-status" else "usdb-indexer",
+                         consensus_ready=True, current=982273, total=982273, phase="Indexing", message="SECRET")
+            return subprocess.CompletedProcess([], 0, json.dumps(ready))
+
+        with mock.patch.object(node, "_collect_compose_services", return_value=services), \
+             mock.patch.object(node, "run_helper", helper), \
+             mock.patch.object(node, "_chain_component", return_value=chain), \
+             mock.patch.object(node, "_resource_progress", return_value=({}, False)), \
+             mock.patch.object(node, "_mining_status", return_value={"state": "WAITING"}) as mining, \
+             mock.patch.object(node.node_observation, "observe_incidents", return_value=dict(status="available", events=[])):
+            value = control_plane_monitor.collect(layout, node, include_resources=False,
+                                                  deadline=time.monotonic() + 25, checkpoint=checkpoints.append)
+        self.assertEqual(calls, ["data-status", "indexer-status", "progress"])
+        self.assertEqual(mining.call_args.kwargs["native_sample"][0]["rpc_failure"]["kind"], "timeout")
+        self.assertTrue(value["observation_available"])
+        self.assertEqual([p["outcome"] for p in checkpoints[-1]["probes"]], ["ok", "ok", "timeout"])
+        self.assertEqual(checkpoints[-1]["probes"], value["probes"])
+        self.assertEqual(checkpoints[-1]["network"], value["network"])
+        self.assertEqual(checkpoints[-1]["observations"]["incidents"]["status"], "unavailable")
+        self.assertTrue(all(not item["observation_available"] for item in checkpoints))
+        self.assertNotIn("SECRET", json.dumps([value, checkpoints]))
+
     def test_monitor_distinguishes_rpc_and_helper_deadlines_without_reusing_readiness(self):
         from control_plane_monitor import project
         from common.bitcoin_readiness import failed_rpc

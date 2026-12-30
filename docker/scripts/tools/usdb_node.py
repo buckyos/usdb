@@ -4920,11 +4920,11 @@ def _resource_progress(layout, env, services, components) -> tuple[dict[str, Any
     return resources, resource_waiting
 
 
-def _mining_progress(layout, services, chain_component, components, overall):
+def _mining_progress(layout, services, chain_component, components, overall, *, native_sample=None):
     """Retain miner role and drift observations for both native and legacy nodes."""
     mining = None
     if services.get("usdb-chain", {}).get("state") == "running" or (layout.node_env.parent / "node.mining.json").exists():
-        mining = _mining_status(layout)
+        mining = _mining_status(layout, native_sample=native_sample)
         if mining.get("state") == "SWITCHING" and chain_component["state"] not in {"FAILED", "BLOCKED"}:
             chain_component.update(state="STARTING", detail=mining.get("detail", "Applying mining configuration"))
             overall = _overall_progress_state(components)
@@ -5618,10 +5618,10 @@ def _finish_node_status(
     return report
 
 
-def _mining_status(layout: ReleaseLayout) -> dict[str, Any]:
+def _mining_status(layout: ReleaseLayout, *, native_sample=None) -> dict[str, Any]:
     """Keep mining observations separate from lifecycle and resource gates."""
     import usdb_mining
-    return usdb_mining.observe(layout)
+    return usdb_mining.observe(layout, native_sample=native_sample, status_only=True)
 
 
 def collect_node_status(layout: ReleaseLayout) -> dict[str, Any]:

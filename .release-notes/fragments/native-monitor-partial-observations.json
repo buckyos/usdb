@@ -1,0 +1,16 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "native-monitor-partial-observations",
+  "type": "fixed",
+  "scopes": ["bitcoin", "node-runtime"],
+  "summary": "Keep completed service observations when a native Bitcoin monitor round times out",
+  "details": [
+    "Reuse Bitcoin and balance-history results once per read-only progress request. Mining authorization and role changes still require independent fresh checks.",
+    "Apply the monitor deadline to helper and chain calls. Save completed service heights before probing Bitcoin and mark timed-out partial observations unavailable for health decisions."
+  ],
+  "operator_actions": [
+    "Upgrade the node kit and restart the monitor to collect partial observations. Upgrade USDBNode separately to display diagnostic reasons."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": []
+}

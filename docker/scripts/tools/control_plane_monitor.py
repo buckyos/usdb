@@ -15,7 +15,7 @@ import time
 from control_plane_resources import ResourceCollector
 import node_observation
 import bitcoin_startup_progress
-from node_resource_metrics import capture_probes
+from node_resource_metrics import SERIALIZE_RESERVE_SECS, capture_probes
 
 SCHEMA = "usdb-console-monitor:v1"
 # Deliberate projection: never export node.env, credentials, raw RPC errors,
@@ -112,12 +112,27 @@ def read_token(path: Path) -> str:
     return value
 
 
-def collect(layout, node, collector=None, *, include_resources=True) -> dict:
+def collect(layout, node, collector=None, *, include_resources=True, deadline=None, checkpoint=None) -> dict:
     """Collect a sanitized snapshot; the core monitor owns persistence and publication."""
     observed = int(time.time() * 1000)
     env = {}
+    last_partial = None
+
+    def save(components):
+        nonlocal last_partial
+        # Only this round's allowlisted fields may cross the process boundary.
+        # The parent has an independent incident probe. Never certify partial health.
+        partial = dict(release_id=layout.release_id, network=node._status_network_identity(layout),
+                       observed_at=node_observation.now(), overall_state="UNAVAILABLE", components=components)
+        node_observation.attach(partial, layout, node, read_incidents=False)
+        value = project(partial, observed)
+        value.update(observation_available=False, probes=list(probes),
+                     collection=dict(outcome="timeout", partial=True))
+        last_partial = value
+        checkpoint(value)
+
     try:
-        with capture_probes() as probes:
+        with capture_probes(deadline=deadline, checkpoint=save if checkpoint else None) as probes:
             report = project(node.collect_node_progress(layout), observed)
         report["probes"] = probes
         # Expose configured ceilings, never the rest of the private environment.
@@ -138,6 +153,12 @@ def collect(layout, node, collector=None, *, include_resources=True) -> dict:
         report = dict(schema_version=SCHEMA, observed_at_ms=observed, observation_available=False,
                       overall_state="UNAVAILABLE", components=[])
         report["probes"] = probes
+    # A shortened helper can exhaust the shared budget before the supervisor
+    # intervenes. Attribute it to the round instead of blaming that service.
+    if (last_partial is not None and deadline is not None
+            and time.monotonic() >= deadline - SERIALIZE_RESERVE_SECS
+            and (not report["observation_available"] or any(p["outcome"] == "timeout" for p in probes))):
+        report = dict(last_partial, probes=probes)
     # A daemon uses a persistent resource sampler; isolated service probes must
     # not start a new expensive directory scan on every iteration.
     if not include_resources:

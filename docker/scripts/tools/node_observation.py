@@ -191,7 +191,7 @@ def project(value) -> dict:
     return result
 
 
-def attach(report, layout, node) -> dict:
+def attach(report, layout, node, *, read_incidents=True) -> dict:
     """Add current evidence to either report without repeating service RPC probes.
 
     The lifecycle report may not probe readiness; absence there is explicitly
@@ -220,5 +220,5 @@ def attach(report, layout, node) -> dict:
             item["probe_status"] = "available" if component["rpc_available"] else "unavailable"
         services[name] = item
     report["observations"] = project({"schema_version": SCHEMA, "observed_at": now(), "services": services,
-                                      "incidents": observe_incidents(layout, node)})
+                                      "incidents": observe_incidents(layout, node) if read_incidents else None})
     return report

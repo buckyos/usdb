@@ -70,6 +70,28 @@ class MetricTests(unittest.TestCase):
             with mock.patch.object(metrics, "command", return_value=inspect):
                 self.assertIn("cgroup_v2", metrics.Collector(proc, cg).sample(resources)["items"][1]["missing"])
 
+    def test_monitor_deadline_is_shared_by_helpers_and_chain_and_scoped_to_one_round(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{"ready":true}'))
+        helper = metrics.trace_helper(run)
+        rpc = mock.Mock()
+        batch = metrics.trace_chain_rpc(rpc)
+        with metrics.capture_probes(deadline=25) as probes, mock.patch.object(metrics.time, "monotonic") as clock:
+            clock.return_value = 4
+            helper(None, "run_testnet_bitcoin.sh", ["progress"], command_timeout_secs=22)
+            self.assertEqual(run.call_args.kwargs["command_timeout_secs"], 20.5)
+            clock.return_value = 24
+            batch("url", (), timeout_secs=8)
+            self.assertEqual(rpc.call_args.kwargs["timeout_secs"], 0.5)
+            clock.return_value = 25
+            with self.assertRaises(subprocess.TimeoutExpired):
+                helper(None, "run_testnet_runtime.sh", ["indexer-status"])
+            with self.assertRaisesRegex(ValueError, "chain RPC timed out"):
+                batch("url", ())
+            self.assertEqual([p["outcome"] for p in probes], ["ok", "ok", "timeout", "timeout"])
+            self.assertEqual((run.call_count, rpc.call_count), (1, 1))
+        helper(None, "run_testnet_bitcoin.sh", ["progress"], command_timeout_secs=45)
+        self.assertEqual(run.call_args.kwargs["command_timeout_secs"], 45)
+
     def test_probe_instrumentation_is_opt_in_and_never_records_rpc_payloads(self):
         @metrics.trace_helper
         def helper(*args, **kwargs):
