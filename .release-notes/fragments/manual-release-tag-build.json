@@ -1,0 +1,14 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "manual-release-tag-build",
+  "type": "added",
+  "scopes": ["release", "testing"],
+  "summary": "Recover a missed USDB or Go release build by running Release Build on the existing annotated tag",
+  "details": [
+    "Manual and push builds share tag validation, Fast checks, image production and per-tag concurrency. A successful build for the same tag and revision prevents a second build.",
+    "Candidate requires one successful build per repository and verifies the exact tag and commit of the required reusable workflows. SourceDAO still requires its pinned push run."
+  ],
+  "operator_actions": [],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": false},
+  "references": []
+}

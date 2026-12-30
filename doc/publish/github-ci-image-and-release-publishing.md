@@ -125,6 +125,31 @@ compatibility lock 不参与 Explorer 发版。
 草稿附件仍不能匿名下载；部署应使用 Explorer 后续发布的安装包。
 网络资料由 [Explorer 契约导出工具](../interfaces/explorer-rpc-v1.md)提供。
 
+#### 补跑遗漏的标签构建
+
+两仓从包含 `workflow_dispatch` 的版本开始支持。先确认两个远端标签都存在、Actions 已启用，再查看各自的运行记录。
+
+```bash
+REL=usdb-testnet-v1-r29
+for repo in usdb go-ethereum; do
+  gh run list -R "buckyos/$repo" -w usdb-release-build.yml -b "$REL"
+done
+```
+
+- 已成功的仓库无需操作。排队中或运行中请等待。
+- 已有失败记录，优先用 `gh run rerun RUN_ID -R buckyos/仓库名` 重跑全部任务，确保所有镜像属于同一 attempt。
+- 标签已推送但未创建运行时，在缺失的一仓执行下面的命令。网页端在 **Use workflow from** 选择同一标签。
+
+```bash
+# 例如只有 Go 仓库缺少构建
+gh workflow run usdb-release-build.yml -R buckyos/go-ethereum --ref "$REL"
+# 仅当 USDB 仓库也缺少构建时才执行
+gh workflow run usdb-release-build.yml -R buckyos/usdb --ref "$REL"
+```
+
+补跑仍需验证附注标签、主线归属、Fast 和镜像构建。自动和手动构建按标签串行，已有成功记录会拒绝重复构建。
+旧标签若不包含手动入口，且没有可重跑的记录，保留原标签并使用下一个发布序号。不要删除或移动原标签。
+
 ### 3.2 USDB services
 
 入口：
@@ -363,7 +388,8 @@ workflow 会：
 2. 检查两个 tag target 都属于各自 `master` 历史；
 3. 从 Go tag commit 的 compatibility lock 取得 SourceDAO revision，并要求其中 USDB revision 等于
    USDB tag target；
-4. 在两个仓库分别查找该 tag 上唯一成功的 `USDB Release Build` push run，并校验 locked SourceDAO Fast run；
+4. 每仓只接受该标签唯一成功的 `USDB Release Build`，允许 `push` 或 `workflow_dispatch`，
+   核对运行名称、标签、提交及所需子工作流的完整标签引用和 SHA。锁定的 SourceDAO Fast 仍只接受 `push`；
 5. `nightly/weekly` 额外要求同一 Go revision 上成功的中央长测 run，不允许借用其他 commit 的结果；
 6. 从 run ID、attempt 和 source commit 构造唯一 candidate tag，再把 tag 解析为不可变 OCI digest；
 7. 严格校验 `testnet-v0` network bundle，并用选中的 Go revision 重算 genesis block hash；

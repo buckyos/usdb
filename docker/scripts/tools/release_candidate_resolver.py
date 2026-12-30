@@ -119,21 +119,26 @@ def select_successful_run(
     expected_referenced_workflows: set[str],
     repository: str,
 ) -> dict[str, int]:
+    """Accept only one successful tag build, including a manual recovery of a missed push."""
     require_revision(revision, f"{repository} revision")
     require_release_id(release_id)
     workflow_runs = payload.get("workflow_runs")
     if not isinstance(workflow_runs, list):
         raise ValueError(f"{repository} workflow API response is missing workflow_runs")
+    if payload.get("total_count", len(workflow_runs)) != len(workflow_runs):
+        raise ValueError(f"{repository} release build search is incomplete")
 
     candidates: list[dict[str, Any]] = []
+    tag_ref = f"refs/tags/{release_id}"
     for run in workflow_runs:
         if not isinstance(run, dict):
             continue
         if (
-            not workflow_path_matches(run.get("path"), RELEASE_WORKFLOW_PATH)
+            run.get("path") not in (RELEASE_WORKFLOW_PATH, f"{RELEASE_WORKFLOW_PATH}@{tag_ref}")
             or run.get("head_sha") != revision
+            or run.get("head_branch") != release_id
             or run.get("display_title") != f"USDB release {release_id}"
-            or run.get("event") != "push"
+            or run.get("event") not in ("push", "workflow_dispatch")
             or run.get("status") != "completed"
             or run.get("conclusion") != "success"
         ):
@@ -141,10 +146,13 @@ def select_successful_run(
         referenced = run.get("referenced_workflows")
         if not isinstance(referenced, list):
             continue
+        # A branch can share the tag name and commit. Require the full Git ref
+        # and revision of every required local reusable workflow.
         referenced_paths = {
             entry.get("path")
             for entry in referenced
             if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+            and entry.get("ref") == tag_ref and entry.get("sha") == revision
         }
         if not expected_referenced_workflows.issubset(referenced_paths):
             continue
@@ -161,9 +169,9 @@ def select_successful_run(
 
     run_id = candidates[0].get("id")
     run_attempt = candidates[0].get("run_attempt")
-    if not isinstance(run_id, int) or run_id <= 0:
+    if type(run_id) is not int or run_id <= 0:
         raise ValueError(f"{repository} workflow run ID must be a positive integer")
-    if not isinstance(run_attempt, int) or run_attempt <= 0:
+    if type(run_attempt) is not int or run_attempt <= 0:
         raise ValueError(f"{repository} workflow run attempt must be a positive integer")
     return {"id": run_id, "attempt": run_attempt}
 

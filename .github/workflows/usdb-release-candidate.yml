@@ -143,12 +143,13 @@ jobs:
           source_dao_revision="$(jq -er \
             '.dependencies.source_dao.revision' \
             go-ethereum/scripts/usdb/ci-revisions.json)"
-          gh api \
-            "/repos/buckyos/usdb/actions/workflows/usdb-release-build.yml/runs?event=push&status=success&head_sha=${USDB_REVISION}&per_page=100" \
-            >usdb-release-runs.json
-          gh api \
-            "/repos/buckyos/go-ethereum/actions/workflows/usdb-release-build.yml/runs?event=push&status=success&head_sha=${GO_ETHEREUM_REVISION}&per_page=100" \
-            >go-release-runs.json
+          # The resolver checks the event and the tag ref of each reusable workflow.
+          release_runs() {
+            local repo="$1" revision="$2"
+            gh api "/repos/buckyos/$repo/actions/workflows/usdb-release-build.yml/runs?branch=$RELEASE_ID&status=success&head_sha=$revision&per_page=100"
+          }
+          release_runs usdb "$USDB_REVISION" >usdb-release-runs.json
+          release_runs go-ethereum "$GO_ETHEREUM_REVISION" >go-release-runs.json
           gh api \
             "/repos/buckyos/SourceDAO/actions/workflows/usdb-fast.yml/runs?event=push&status=success&head_sha=${source_dao_revision}&per_page=100" \
             >source-dao-fast-runs.json

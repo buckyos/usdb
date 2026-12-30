@@ -93,7 +93,8 @@ class ReleaseCandidateResolverTests(unittest.TestCase):
                     "status": "completed",
                     "conclusion": "success",
                     "referenced_workflows": [
-                        {"path": path} for path in sorted(workflows)
+                        {"path": path, "ref": f"refs/tags/{self.release_id}", "sha": revision}
+                        for path in sorted(workflows)
                     ],
                 }
             ]
@@ -233,10 +234,77 @@ class ReleaseCandidateResolverTests(unittest.TestCase):
         self.assertEqual(result["sourcedao_tools_tag"],
                          f"ghcr.io/buckyos/sourcedao-bootstrap-tools:git-{self.source_dao_revision}-run-303-1")
 
-    def test_non_push_or_wrong_revision_run_is_rejected(self) -> None:
-        self.go_runs["workflow_runs"][0]["event"] = "workflow_dispatch"
+    def test_manual_recovery_on_either_tag_retains_run_and_attempt(self) -> None:
+        for payload, key in ((self.go_runs, "go"), (self.usdb_runs, "usdb")):
+            run = payload["workflow_runs"][0]
+            run.update(event="workflow_dispatch", path=RESOLVER.RELEASE_WORKFLOW_PATH, run_attempt=3)
+            result = self.resolve()
+            self.assertEqual(result[f"{key}_run_id"], str(run["id"]))
+            self.assertEqual(result[f"{key}_run_attempt"], "3")
+            self.assertTrue(result["chain_tag" if key == "go" else "services_tag"].endswith(
+                f"-run-{run['id']}-3"))
+            run.update(event="push", run_attempt=2)
+
+    def test_recovery_requires_exact_workflow_tag_revision_and_success(self) -> None:
+        original = self.go_runs["workflow_runs"][0]
+        for field, value in (
+            ("event", "schedule"), ("head_sha", "e" * 40), ("head_branch", "master"),
+            ("path", RESOLVER.RELEASE_WORKFLOW_PATH + "@refs/heads/" + self.release_id),
+            ("path", ".github/workflows/usdb-chain-image.yml"),
+            ("status", "in_progress"), ("conclusion", "failure"),
+            ("id", True), ("run_attempt", False),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                run = dict(original, event="workflow_dispatch")
+                run[field] = value
+                self.go_runs["workflow_runs"] = [run]
+                self.resolve()
+
+    def test_reject_same_name_branch_or_missing_reusable_tag_evidence(self) -> None:
+        original = self.usdb_runs["workflow_runs"][0]
+        for event in ("push", "workflow_dispatch"):
+            for field, value in (("ref", f"refs/heads/{self.release_id}"), ("ref", None),
+                                 ("sha", self.go_revision), ("sha", None)):
+                with self.subTest(event=event, field=field, value=value):
+                    run = copy.deepcopy(original)
+                    run["event"] = event
+                    run["referenced_workflows"][0][field] = value
+                    self.usdb_runs["workflow_runs"] = [run]
+                    with self.assertRaisesRegex(ValueError, "exactly one successful"):
+                        self.resolve()
+
+    def test_recovery_cannot_supersede_success_or_use_incomplete_results(self) -> None:
+        self.go_runs["total_count"] = 2
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.resolve()
+        push = self.go_runs["workflow_runs"][0]
+        manual = dict(push, event="workflow_dispatch", id=204)
+        self.go_runs["workflow_runs"].append(manual)
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            self.resolve()
+        push.update(conclusion="failure")
+        self.assertEqual(self.resolve()["go_run_id"], "204")
+
+    def test_source_dao_still_requires_push(self) -> None:
+        self.source_dao_runs["workflow_runs"][0]["event"] = "workflow_dispatch"
+        with self.assertRaisesRegex(ValueError, "missing successful"):
+            self.resolve()
+
+    def test_release_build_requires_push_or_dispatch(self) -> None:
+        self.go_runs["workflow_runs"][0]["event"] = "pull_request"
         with self.assertRaisesRegex(ValueError, "exactly one successful"):
             self.resolve()
+
+    def test_build_and_discovery_workflows_allow_recovery_only_for_tags(self) -> None:
+        workflows = MODULE_PATH.parents[3] / ".github/workflows"
+        build = (workflows / "usdb-release-build.yml").read_text(encoding="utf-8")
+        candidate = (workflows / "usdb-release-candidate.yml").read_text(encoding="utf-8")
+        self.assertIn("  workflow_dispatch:", build)
+        self.assertIn('"$GITHUB_REF" == "refs/tags/$RELEASE_ID"', build)
+        self.assertIn("actions: read", build)
+        self.assertIn("status=success&per_page=1", build)
+        self.assertIn("usdb-release-build.yml/runs?branch=$RELEASE_ID&status=success", candidate)
+        self.assertIn("SourceDAO/actions/workflows/usdb-fast.yml/runs?event=push", candidate)
 
     def test_master_or_another_release_tag_run_is_rejected(self) -> None:
         self.go_runs["workflow_runs"][0]["display_title"] = "USDB release master"

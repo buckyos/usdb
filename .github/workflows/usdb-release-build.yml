@@ -2,6 +2,7 @@ name: USDB Release Build
 run-name: USDB release ${{ github.ref_name }}
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - usdb-testnet-v*-r*
@@ -18,6 +19,9 @@ jobs:
   release_ref:
     name: Validate annotated release tag
     if: github.repository == 'buckyos/usdb'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -33,7 +37,10 @@ jobs:
           RELEASE_ID: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_TYPE" == "tag" ]]
+          [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF" == "refs/tags/$RELEASE_ID" ]] || {
+            echo "::error::Select the existing release tag in Use workflow from, or pass --ref TAG."
+            exit 1
+          }
           [[ "$RELEASE_ID" =~ ^usdb-(testnet|mainnet)-v[0-9]+-r[1-9][0-9]*$ ]] || {
             echo "invalid USDB release tag: $RELEASE_ID" >&2
             exit 1
@@ -43,13 +50,26 @@ jobs:
             exit 1
           }
           revision="$(git rev-list -n 1 "refs/tags/${RELEASE_ID}")"
-          [[ "$revision" == "$(git rev-parse HEAD)" ]] || {
+          [[ "$revision" == "$(git rev-parse HEAD)" && "$revision" == "$(git rev-parse "${GITHUB_SHA}^{commit}")" ]] || {
             echo "checked-out commit does not match release tag target $revision" >&2
             exit 1
           }
           git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
           git merge-base --is-ancestor "$revision" refs/remotes/origin/master || {
             echo "release tag target is not in master history: $revision" >&2
+            exit 1
+          }
+
+      - name: Reject a second successful build for this tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Push and manual recovery share the same per-tag concurrency group.
+          builds="$(gh api "/repos/$GITHUB_REPOSITORY/actions/workflows/usdb-release-build.yml/runs?branch=$GITHUB_REF_NAME&head_sha=$(git rev-parse HEAD)&status=success&per_page=1" --jq '.total_count')"
+          [[ "$builds" == 0 ]] || {
+            echo "::error::Expected no previous successful Release Build for $GITHUB_REF_NAME, found $builds. Check existing runs before continuing."
             exit 1
           }
 
