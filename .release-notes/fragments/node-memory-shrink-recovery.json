@@ -1,0 +1,18 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "node-memory-shrink-recovery",
+  "type": "fixed",
+  "scopes": ["node-runtime", "deployment"],
+  "summary": "Stop repeated controller restarts when Docker restores a running node after a VM memory reduction",
+  "details": [
+    "Report a manual resource conflict with the recorded and effective capacities, active services and recovery steps. The managed controller exits with status 2 while existing services can continue syncing.",
+    "Preview the stopped-node budget without changing running limits. Insufficient capacity, invalid plans, unfinished transitions and unknown container states withhold restart advice.",
+    "The private console and monitor distinguish the controller failure from service progress. Updated USDBNode readers and collectors support the same diagnosis."
+  ],
+  "operator_actions": [
+    "Upgrade the node kit and restart the managed monitor to load the new checks. Review usdb-node resources before scheduling downtime.",
+    "For a validated stop_then_up plan, run usdb-node down during maintenance, confirm all node containers including Bitcoin have stopped, then run usdb-node up and verify progress with usdb-node status --watch."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": ["https://github.com/buckyos/usdb/issues/53"]
+}

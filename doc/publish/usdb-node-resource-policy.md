@@ -145,6 +145,14 @@ usdb-node status --watch
 重算，再进入常规预检；旧 `steady` 重新归为 `catchup` 接受实时观察。已经完成降档的节点
 冷启动采用 `core-catchup`，确认同步后再释放额度。原有 release 激活、数据身份和
 快照兼容检查仍然执行。容量变化且容器运行、未知 Docker 状态或未完成的切换不会被擅自重算。
+运行阶段自动预算节点遇到真实缩容时，`status --json` 的 `checks.resources.recovery`、
+`status --progress-json` 的 `resources.recovery` 和 `resources --json` 的 `recovery`
+分别报告当次检查的原因、容量（字节）、可确认的活动服务名和建议动作。
+`resources` 试算与实际停机恢复共用预算计算，执行时在操作锁内再次核对。验证失败时不展示可执行的停启方案。
+确定需要人工介入时，`controller run` 返回 2，由标准单元的 `RestartPreventExitStatus=2` 阻止反复拉起。
+单独发生的 Docker 观测失败保留普通失败退出码，允许瞬时故障重试。交互式 `up --json` 失败仍返回 1，
+确定的资源冲突附带 `outcome=manual_action_required` 和 `recovery`。操作步骤见[资源手册](../handbook/node/resources.md)。
+
 旧版 `catchup / compact` 在显式 `up` 时迁移到 `core-catchup`；容量不变时可通过已有的
 切换日志正常停止 Core 及其消费者后恢复，无需操作者手工修改容器限额。
 因此缩容后直接运行只读 `doctor` 可能仍看到旧预算不符，可先显式重算再检查：

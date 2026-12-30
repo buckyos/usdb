@@ -44,6 +44,11 @@ def project(report: dict, now_ms: int) -> dict:
         "result", "exit_code", "exit_status",
     ))
     result["resources"] = select(report.get("resources"), ("mode", "phase", "target_phase", "transition_pending", "runtime_adopted", "host_memory_bytes", "external_services_bytes"))
+    if isinstance(report.get("resources"), dict):
+        from node_resource_lifecycle import public_recovery
+        recovery = public_recovery(report["resources"].get("recovery"))
+        if recovery:
+            result["resources"]["recovery"] = recovery
     result["mining"] = select(report.get("mining"), ("state", "enabled", "drift", "observation_unavailable", "role", "configured_role", "runtime_role"))
     from ord_runtime import FIELDS
     result["minting"] = select(report.get("minting"), (*FIELDS, "enabled", "backend_ready", "transactions_enabled"))

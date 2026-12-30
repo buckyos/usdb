@@ -37,6 +37,15 @@ export interface NodeObservation {
   }> }
 }
 
+export interface ResourceRecoveryInfo {
+  reason: 'RESOURCE_REBUDGET_REQUIRED' | 'RESOURCE_CAPACITY_INSUFFICIENT' | 'RESOURCE_TRANSITION_PENDING'
+    | 'RESOURCE_INVENTORY_UNAVAILABLE' | 'RESOURCE_PLAN_INVALID'
+  action: 'stop_then_up' | 'up' | 'review'
+  recorded_bytes: number
+  current_bytes: number
+  active_services?: string[]
+}
+
 export interface MonitorSnapshot {
   status: 'available' | 'missing' | 'stale' | 'unavailable' | 'invalid'
   age_ms?: number | null
@@ -58,7 +67,7 @@ export interface MonitorSnapshot {
         alert_id?: string | null; evidence: Record<string, unknown> }>
     }
     controller?: { state?: string; runtime_state?: string }
-    resources?: { mode?: string; phase?: string; transition_pending?: boolean; configured_limits_bytes?: Record<string, number>; host_memory_bytes?: number }
+    resources?: { recovery?: ResourceRecoveryInfo; mode?: string; phase?: string; transition_pending?: boolean; configured_limits_bytes?: Record<string, number>; host_memory_bytes?: number }
     mining?: { state?: string }
     minting?: {
       enabled?: boolean; state?: string; backend_ready?: boolean; transactions_enabled?: boolean; observed_at_ms?: number

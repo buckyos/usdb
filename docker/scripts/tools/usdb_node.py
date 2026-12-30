@@ -1140,16 +1140,20 @@ def print_resource_plan(layout: ReleaseLayout, *, json_output: bool) -> None:
     """Preview reachable phases without changing configured or running resources."""
     env = read_env(layout.node_env) if layout.node_env.is_file() else {}
     memory = effective_memory_bytes()
+    import node_resource_lifecycle as lifecycle
+    recovery, desired = lifecycle.inspect_recovery(layout, sys.modules[__name__], env, memory)
+    preview = desired or env
     plans = []
     variants = []
-    for phase in resource_phases(env):
-        variants.append((phase, env))
-        if (phase == "catchup" and env.get("USDB_ORD_RESOURCE_POLICY") == "adaptive-v2"
-                and env.get("USDB_MINTING_ENABLED") == "1"
-                and env.get("USDB_RESOURCE_RUNTIME_BUDGET") not in {"core-ready", "runtime-ready"}):
-            budget = ("runtime-ready" if env.get("USDB_RESOURCE_RUNTIME_BUDGET") in
+    phases = () if recovery and not desired else resource_phases(preview)
+    for phase in phases:
+        variants.append((phase, preview))
+        if (phase == "catchup" and preview.get("USDB_ORD_RESOURCE_POLICY") == "adaptive-v2"
+                and preview.get("USDB_MINTING_ENABLED") == "1"
+                and preview.get("USDB_RESOURCE_RUNTIME_BUDGET") not in {"core-ready", "runtime-ready"}):
+            budget = ("runtime-ready" if preview.get("USDB_RESOURCE_RUNTIME_BUDGET") in
                       {"compact", "core-catchup"} or memory < MIN_HOST_MEMORY_BYTES else "core-ready")
-            variants.append((phase, {**env, "USDB_RESOURCE_RUNTIME_BUDGET": budget}))
+            variants.append((phase, {**preview, "USDB_RESOURCE_RUNTIME_BUDGET": budget}))
     for phase, settings in variants:
         plan = build_resource_plan(memory, phase, settings)
         ord_cache = None
@@ -1179,10 +1183,14 @@ def print_resource_plan(layout: ReleaseLayout, *, json_output: bool) -> None:
               "configured_phase": env.get("USDB_RESOURCE_PHASE"),
               "caps": {key: env.get(key, value) for key, value in resource_cap_defaults(env).items()},
               "phases": plans}
+    if recovery:
+        report["recovery"] = recovery
     if json_output:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(f"Resource policy: {report['mode']}; effective host memory: {_human_bytes(memory)}")
+        if recovery:
+            print(lifecycle.recovery_summary(recovery))
         if runtime_policy(env):
             print(f"Policy v2: phase={report['configured_phase']}; runtime budget={report['runtime_budget']}. "
                   "Fresh bootstrap requires 32 GB; resumed catchup/steady requires at least 16 GB.")
@@ -2755,7 +2763,7 @@ def _resource_containers(layout: ReleaseLayout) -> dict[str, dict[str, Any]]:
     ids: list[str] = []
     for helper in ("run_testnet_bitcoin.sh", "run_testnet_runtime.sh"):
         result = run_helper(layout, helper, ["container-ids"], capture_output=True,
-                            command_timeout_secs=15)
+                            command_timeout_secs=remaining(15))
         for identifier in result.stdout.split():
             if re.fullmatch(r"[0-9a-f]{12,64}", identifier) is None:
                 raise ValueError("invalid container ID returned during resource inspection")
@@ -2765,13 +2773,25 @@ def _resource_containers(layout: ReleaseLayout) -> dict[str, dict[str, Any]]:
     result = subprocess.run(["docker", "inspect", *ids], check=True, capture_output=True,
                             text=True, timeout=remaining(15))
     containers = {}
-    for item in json.loads(result.stdout):
-        service = item["Config"].get("Labels", {}).get("com.docker.compose.service")
-        if service not in SERVICE_MEMORY_KEYS:
-            raise ValueError(f"unbudgeted service in node Compose project: {service}")
+    inventory = json.loads(result.stdout)
+    if not isinstance(inventory, list) or len(inventory) != len(ids):
+        raise ValueError("incomplete Docker container inventory")
+    for item in inventory:
+        if (not isinstance(item, dict) or not isinstance(item.get("State"), dict)
+                or not isinstance(item["State"].get("Status"), str) or "ExitCode" not in item["State"]
+                or not isinstance(item.get("Config"), dict) or "Image" not in item["Config"]
+                or not isinstance(item["Config"].get("Labels"), dict)
+                or not isinstance(item.get("HostConfig"), dict) or "Memory" not in item["HostConfig"]):
+            raise ValueError("invalid Docker container inventory")
+        service = item["Config"]["Labels"].get("com.docker.compose.service")
+        if not isinstance(service, str) or service not in SERVICE_MEMORY_KEYS:
+            raise ValueError("unbudgeted service in node Compose project")
         if service in containers:
             raise ValueError(f"multiple containers for {service} are not covered by the resource plan")
-        values = dict(value.split("=", 1) for value in item["Config"].get("Env", []) if "=" in value)
+        environment = item["Config"].get("Env", [])
+        if not isinstance(environment, list) or not all(isinstance(entry, str) for entry in environment):
+            raise ValueError("invalid Docker container inventory")
+        values = dict(value.split("=", 1) for value in environment if "=" in value)
         containers[service] = {
             "state": item["State"]["Status"],
             "exit_code": item["State"]["ExitCode"],
@@ -4912,7 +4932,15 @@ def _resource_progress(layout, env, services, components) -> tuple[dict[str, Any
     try:
         resources["mode"] = resource_mode(env)
         if resources["mode"] == "auto":
-            validate_resource_environment(env, effective_memory_bytes())
+            import node_resource_lifecycle as lifecycle
+            memory = effective_memory_bytes()
+            if lifecycle.capacity_changed(env, memory):
+                recovery, _ = lifecycle.assess_recovery(env, memory, _read_resource_state(layout), services)
+                if recovery:
+                    resources.update(recovery=recovery, error=lifecycle.recovery_summary(recovery))
+                    return resources, True
+            services = services or {}
+            validate_resource_environment(env, memory)
             resources["phase"] = env["USDB_RESOURCE_PHASE"]
             resources["policy_version"] = env.get(POLICY_VERSION_KEY, "1")
             resources["runtime_budget"] = env.get("USDB_RESOURCE_RUNTIME_BUDGET")
@@ -4995,7 +5023,8 @@ def collect_node_progress(layout: ReleaseLayout) -> dict[str, Any]:
         report["node_role"] = read_env(layout.node_env).get("USDB_NODE_ROLE", "unknown")
     except (OSError, ValueError):
         report["node_role"] = "unconfigured"
-    guidance = dict(overall_state=report["overall_state"], checks={"controller": controller},
+    guidance = dict(overall_state=report["overall_state"],
+                    checks={"controller": controller, "resources": report.get("resources", {})},
                     next_actions=[], operator_guidance=[])
     # Progress and lifecycle use different overall states. Reuse fresh chain
     # membership evidence so WAITING can still explain a missing seed.
@@ -5005,11 +5034,13 @@ def collect_node_progress(layout: ReleaseLayout) -> dict[str, Any]:
         guidance["checks"]["network_membership"] = {
             "state": chain["state"], "reason": chain.get("membership"),
         }
-    apply_controller_guidance(guidance)
     report["controller"] = controller
     node_observation.attach(report, layout, sys.modules[__name__])
     if report["observations"]["incidents"]["events"]:
-        report["overall_state"] = "BLOCKED"
+        guidance["overall_state"] = report["overall_state"] = "BLOCKED"
+        if guidance["checks"]["resources"].pop("recovery", None):
+            report["resources"]["error"] = "Review the durable incident before resource recovery."
+    apply_controller_guidance(guidance)
     return report
 
 
@@ -5066,12 +5097,14 @@ def _collect_node_progress(layout: ReleaseLayout, *, controller_state: str | Non
              "runtime": node_observation.runtime({"status": "unavailable"})}
             for component_id in ("bitcoin", "balance_history", "usdb_indexer", "usdb_chain")
         )
+        resources, _ = _resource_progress(layout, env, None, components)
         return {
             "schema_version": NODE_PROGRESS_SCHEMA_VERSION,
             "release_id": layout.release_id,
             "network_bundle_id": layout.bundle_id,
             "observed_at": observed_at,
             "controller_state": controller_state,
+            "resources": resources,
             "overall_state": _overall_progress_state(components),
             "auxiliary_state": (
                 "READY"
@@ -5666,6 +5699,9 @@ def collect_node_status(layout: ReleaseLayout, *, include_progress=False) -> dic
     report = _collect_node_status(layout, results=results)
     node_observation.attach(report, layout, sys.modules[__name__])
     if report["observations"]["incidents"]["events"]:
+        resources = report["checks"].get("resources", {})
+        if resources.pop("recovery", None):
+            resources["summary"] = "Review the durable incident before resource recovery."
         _finish_node_status(report, "BLOCKED", additional_guidance=(
             "A durable deep BTC reorg incident requires operator review; preserve the recovery record.",))
     if (include_progress and report["overall_state"] in {"READY", "AWAITING_PEERS", "DEGRADED", "STARTING"}
@@ -5788,7 +5824,17 @@ def _collect_node_status(layout: ReleaseLayout, *, results=None) -> dict[str, An
     resource_state: dict[str, Any] = {}
     if resource_mode(env) == "auto":
         try:
-            validate_resource_environment(env, effective_memory_bytes())
+            import node_resource_lifecycle as lifecycle
+            memory = effective_memory_bytes()
+            recovery = None
+            if not identity_pending:
+                recovery, _ = lifecycle.inspect_recovery(layout, sys.modules[__name__], env, memory)
+            if recovery:
+                state = "unavailable" if recovery["reason"] == "RESOURCE_INVENTORY_UNAVAILABLE" else "invalid"
+                checks["resources"] = dict(state=state, recovery=recovery,
+                                           summary=lifecycle.recovery_summary(recovery, include_guidance=False))
+                return _finish_node_status(report, "BLOCKED")
+            validate_resource_environment(env, memory)
             resource_state = _read_resource_state(layout)
             resource_pending = bool(resource_state.get("pending") or resource_state.get("recover_services"))
             checks["resources"] = {"state": "transitioning" if resource_pending else env["USDB_RESOURCE_PHASE"],
@@ -7105,12 +7151,14 @@ def main() -> int:
         print("Check saved settings: usdb-node config. Run usdb-node setup again when ready.", file=sys.stderr)
         return 130
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        from node_resource_lifecycle import ResourceActionRequired
         if args.command in {"up", "mining", "sourcedao", "peers", "version", "config", "top", "upgrade-plan", "upgrade-release", "upgrade-status", "upgrade-cleanup"} and getattr(args, "json", False):
             print(
                 json.dumps(
                     {
                         "schema_version": NODE_UP_SCHEMA_VERSION if args.command == "up" else f"usdb-node-{args.command}:v1",
-                        "outcome": "error",
+                        "outcome": "manual_action_required" if isinstance(error, ResourceActionRequired) else "error",
+                        **({"recovery": error.recovery} if isinstance(error, ResourceActionRequired) else {}),
                         "error": str(error),
                     },
                     indent=2,
@@ -7119,13 +7167,14 @@ def main() -> int:
             )
         else:
             label = (
-                "USDB node action required" if isinstance(error, HostSessionRefreshRequired)
+                "USDB node action required" if isinstance(error, (HostSessionRefreshRequired, ResourceActionRequired))
                 else "USDB node operation failed"
             )
             print(f"{label}: {error}", file=sys.stderr)
         import node_firewall
         import assumeutxo_node
-        if args.command == "controller" and isinstance(error, (node_firewall.FirewallInspectionRequired,
+        if args.command == "controller" and isinstance(error, (ResourceActionRequired,
+                                                               node_firewall.FirewallInspectionRequired,
                                                                assumeutxo_node.BootstrapPreparationRequired)):
             return CONTROLLER_MANUAL_EXIT_CODE
         return 1

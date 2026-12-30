@@ -328,6 +328,13 @@ def _startup_guidance(report, controller):
 
 def apply_controller_guidance(report: dict) -> None:
     """Add operator actions while keeping runtime readiness and foreground startup intact."""
+    recovery = report["checks"].get("resources", {}).get("recovery")
+    if recovery:
+        report["up"] = dict(mode="manual", summary=recovery["guidance"])
+        report["next_actions"] = ["usdb-node resources", "usdb-node status --watch"]
+        report["operator_guidance"] = [
+            "Check service health and block progress independently of controller startup."
+        ]
     controller = report["checks"].get("controller")
     if not controller:
         return
@@ -357,7 +364,11 @@ def apply_controller_guidance(report: dict) -> None:
         membership = report["checks"].get("network_membership", {})
         needs_seed = (membership.get("state") == "WAITING" and membership.get("reason") == "SEED_REQUIRED"
                       and overall in {"AWAITING_PEERS", "WAITING", "SYNCING", "STARTING"})
-        if needs_seed and (active == "inactive" or (active == "failed" and manual)):
+        if recovery and active == "failed":
+            controller.update(display_state="manual_action" if manual else "failed",
+                              summary="Controller stopped. Check the resource conflict and live services separately.")
+            actions.append("usdb-node resources")
+        elif needs_seed and (active == "inactive" or (active == "failed" and manual)):
             controller.update(display_state="waiting_for_seed",
                               summary="Chain is running; add a seed to join the network")
             actions.extend(["usdb-node peers add ENODE", "usdb-node peers status --watch"])

@@ -217,6 +217,149 @@ class RuntimeHandoffTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
+    def test_vm_shrink_controller_previews_exact_stopped_plan_without_mutating_live_services(self):
+        f = RuntimeResources(self.root, memory=21999050752, phase="steady", runtime_budget="compact")
+        f.memory = 17259466752
+        original = f.layout.node_env.read_bytes()
+        with f.patches(), mock.patch.object(sys, "argv", ["usdb-node", "controller", "run"]), \
+                mock.patch.object(node, "load_release_layout", return_value=f.layout), \
+                mock.patch("node_network_switch.require_selected_network"), mock.patch("node_network_switch.reconcile"), \
+                mock.patch("usdb_peers.pending", return_value=False), mock.patch("usdb_mining.pending", return_value=False):
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(node.main(), 2)
+            self.assertIn("RESOURCE_REBUDGET_REQUIRED", errors.getvalue())
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                node.print_resource_plan(f.layout, json_output=True)
+            preview = json.loads(output.getvalue())
+            recovery = preview["recovery"]
+            self.assertEqual(recovery["active_services"], sorted(f.containers))
+            self.assertEqual(recovery["action"], "stop_then_up")
+            self.assertEqual(recovery["recorded_bytes"], 21999050752)
+            self.assertEqual(recovery["current_bytes"], f.memory)
+            with mock.patch.object(sys, "argv", ["usdb-node", "up", "--json"]), \
+                    contextlib.redirect_stdout(io.StringIO()) as response:
+                self.assertEqual(node.main(), 1)
+                failure = json.loads(response.getvalue())
+                self.assertEqual(failure["outcome"], "manual_action_required")
+                self.assertEqual(failure["recovery"], recovery)
+            with mock.patch.object(node, "_resource_containers", side_effect=OSError("Docker offline")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(node.main(), 1)
+                f.memory = 15_000_000_000
+                self.assertEqual(node.main(), 2)
+                f.memory = recovery["current_bytes"]
+            self.assertEqual(preview["phases"][0]["runtime_budget"], "core-catchup")
+            self.assertEqual(f.layout.node_env.read_bytes(), original)
+            self.assertFalse(f.events)
+            for item in f.containers.values():
+                item["state"] = "exited"
+            stopped, _ = lifecycle.inspect_recovery(f.layout, node, node.read_env(f.layout.node_env), f.memory)
+            self.assertEqual(stopped["action"], "up")
+            self.assertTrue(lifecycle.prepare_for_up(f.layout, node))
+            updated = node.read_env(f.layout.node_env)
+            self.assertEqual(int(updated["USDB_RESOURCE_HOST_MEMORY_BYTES"]), f.memory)
+            self.assertEqual(lifecycle.inspect_recovery(f.layout, node, updated, f.memory), (None, None))
+            self.assertEqual(int(updated["BTC_MEMORY_LIMIT"]), preview["phases"][0]["limits"]["BTC_MEMORY_LIMIT"])
+            self.assertEqual(updated["USDB_RESOURCE_RUNTIME_BUDGET"], "core-catchup")
+            policy.validate_resource_environment(updated, f.memory)
+            # Continue through real native startup logic with fake Docker and RPC.
+            # A retained chain must not skip re-checking the current foreground tip.
+            with mock.patch.object(node, "_runtime_lifecycle_status", return_value={"state": "ready"}), \
+                    mock.patch.object(assumeutxo_node.time, "sleep", side_effect=f.sleep):
+                monitor = mock.Mock()
+                assumeutxo_node.start_native_node(f.layout, sync_timeout_secs=5, output_to_stderr=True,
+                                                  progress_monitor=monitor)
+                monitor.set_phase.assert_called_with("ready")
+            for name in recovery["active_services"]:
+                self.assertEqual(f.containers[name]["state"], "running")
+                self.assertEqual(f.containers[name]["memory"], int(updated[policy.SERVICE_MEMORY_KEYS[name]]))
+            self.assertTrue(lifecycle.observations(f.layout, node)["complete"])
+            self.assertFalse(lifecycle.prepare_for_up(f.layout, node))
+
+    def test_shrink_never_recommends_stopping_before_a_valid_plan_and_inventory(self):
+        f = RuntimeResources(self.root, memory=21999050752, phase="steady", runtime_budget="compact")
+        original = f.layout.node_env.read_bytes()
+        with f.patches():
+            f.memory = 15999999999
+            with self.assertRaises(lifecycle.ResourceActionRequired) as error:
+                lifecycle.prepare_for_up(f.layout, node)
+            self.assertEqual(error.exception.recovery["reason"], "RESOURCE_CAPACITY_INSUFFICIENT")
+            self.assertNotIn("usdb-node down", str(error.exception))
+            f.memory = 17259466752
+            with mock.patch.object(node, "_resource_containers", side_effect=OSError("unreachable")):
+                with self.assertRaises(OSError):
+                    lifecycle.prepare_for_up(f.layout, node)
+            f.containers["btc-node"]["state"] = "removing"
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                lifecycle.prepare_for_up(f.layout, node)
+            node._write_resource_state(f.layout, dict(schema_version="usdb-resource-state:v1",
+                bundle_id=f.layout.bundle_id, phase="steady", pending=False, recover_services=["usdb-chain"]))
+            with self.assertRaises(lifecycle.ResourceActionRequired) as error:
+                lifecycle.prepare_for_up(f.layout, node)
+            self.assertEqual(error.exception.recovery["reason"], "RESOURCE_TRANSITION_PENDING")
+            self.assertNotIn("usdb-node down", str(error.exception))
+        self.assertEqual(f.layout.node_env.read_bytes(), original)
+        self.assertFalse(f.events)
+
+    def test_shrink_rejects_a_modified_automatic_plan_before_any_write(self):
+        f = RuntimeResources(self.root, memory=21999050752, phase="steady", runtime_budget="compact")
+        f.memory = 17259466752
+        values = node.read_env(f.layout.node_env)
+        values["BH_MEMORY_LIMIT"] = str(int(values["BH_MEMORY_LIMIT"]) + policy.MIB)
+        f.layout.node_env.write_text(node.upsert_env("", values))
+        f.containers.clear()
+        with f.patches(), self.assertRaises(lifecycle.ResourceActionRequired) as error:
+            lifecycle.prepare_for_up(f.layout, node)
+        self.assertEqual(error.exception.recovery["reason"], "RESOURCE_PLAN_INVALID")
+        self.assertEqual(node.read_env(f.layout.node_env), values)
+        self.assertFalse(f.events)
+
+    def test_incomplete_docker_inspect_is_not_proof_of_shutdown(self):
+        helper = mock.Mock(stdout="a" * 64)
+        with mock.patch.object(node, "run_helper", return_value=helper), mock.patch.object(node.subprocess, "run") as run:
+            for data in ([], [{}], [{}, {}]):
+                run.return_value.stdout = json.dumps(data)
+                with self.assertRaisesRegex(ValueError, "inventory"):
+                    node._resource_containers(None)
+
+    def test_shrink_status_and_progress_keep_the_same_evidence_and_no_unsafe_advice(self):
+        f = RuntimeResources(self.root, memory=21999050752, phase="steady", runtime_budget="compact")
+        f.layout.images = {}
+        f.memory = 17259466752
+        with f.patches(), mock.patch.object(node, "_validate_node_config"), mock.patch("node_identity.require_ready"), \
+                mock.patch("node_controller_status.inspect_controller", return_value=dict(
+                    state="installed", configuration_state="current", runtime_state="failed", load_state="loaded",
+                    observation_available=True, exit_code=1, exit_status=2, result="exit-code", autostart="enabled")), \
+                mock.patch.object(node, "_snapshot_lifecycle_status", return_value=dict(state="native", summary="native")), \
+                mock.patch.object(node, "_script_registry_doctor_status", return_value=dict(state="skipped", summary="skipped")):
+            status = node._collect_node_status(f.layout)
+            checks = status["checks"]
+            self.assertEqual(status["overall_state"], "BLOCKED")
+            self.assertEqual(checks["controller"]["display_state"], "manual_action")
+            self.assertIn("usdb-node down", status["up"]["summary"])
+            self.assertNotIn("usdb-node up", status["next_actions"])
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                node._print_node_status_report(status)
+            self.assertEqual(output.getvalue().count("usdb-node down"), 1)
+            self.assertIn("22.00 GB -> 17.26 GB, -21.5%", output.getvalue())
+            progress, waiting = node._resource_progress(f.layout, node.read_env(f.layout.node_env), f.containers, [])
+            self.assertTrue(waiting)
+            self.assertEqual(progress["recovery"], checks["resources"]["recovery"])
+            incident = dict(status="available", events=[dict(code="DEEP_REORG_HALTED", latched=True)])
+            with mock.patch("node_observation.observe_incidents", return_value=incident):
+                blocked = node.collect_node_status(f.layout)
+                self.assertNotIn("usdb-node down", json.dumps(blocked))
+                self.assertNotIn("recovery", blocked["checks"]["resources"])
+            with mock.patch.object(node, "_resource_containers", side_effect=OSError("offline")):
+                report = node._collect_node_status(f.layout)
+                self.assertEqual(report["checks"]["resources"]["state"], "unavailable")
+                self.assertNotIn("usdb-node down", json.dumps(report))
+            f.memory = 15000000000
+            report = node._collect_node_status(f.layout)
+            self.assertEqual(report["checks"]["resources"]["recovery"]["reason"], "RESOURCE_CAPACITY_INSUFFICIENT")
+            self.assertNotIn("usdb-node down", json.dumps(report))
+
     def test_ord_v2_handoff_recovers_after_graceful_stop_and_cold_start_keeps_policy(self):
         f = RuntimeResources(self.root, memory=64 * policy.GIB, ord_enabled=True,
                              runtime_budget="core-catchup", ord_policy="adaptive-v2")

@@ -8,7 +8,8 @@ import sys
 import time
 import uuid
 
-from resource_policy import (MIN_HOST_MEMORY_BYTES, POLICY_VERSION_KEY, build_resource_plan,
+from resource_policy import (MIN_HOST_MEMORY_BYTES, MIN_RUNTIME_MEMORY_BYTES, POLICY_VERSION_KEY,
+                             SERVICE_MEMORY_KEYS, ResourceCapacityError, build_resource_plan,
                              chain_resources_ready, resource_mode,
                              runtime_policy, same_host_memory_capacity, validate_resource_environment)
 
@@ -17,6 +18,144 @@ ACTIVE = {"running", "restarting", "paused"}
 # Keep the core pipeline available until it has released its old allocation.
 ORDER = ("ord-server", "usdb-chain", "usdb-indexer", "balance-history", "usdb-control-plane")
 JOBS = {"snapshot-loader", "script-registry-installer", "paired-checkpoint-recovery", "btc-snapshot-bootstrap", "usdb-chain-init"}
+
+
+class ResourceActionRequired(ValueError):
+    """A verified resource conflict cannot be fixed by retrying the controller."""
+
+    def __init__(self, recovery):
+        self.recovery = recovery
+        super().__init__(recovery_summary(recovery))
+
+
+RECOVERY_STEPS = {
+    "stop_then_up": ("The new budget fits. Schedule downtime, run usdb-node down, confirm all "
+                     "node containers including Bitcoin have stopped, then run usdb-node up."),
+    "up": "The stopped node can adopt the new budget. Run usdb-node up to recheck and apply it.",
+    "review": "Check usdb-node resources and usdb-node status --details before scheduling downtime.",
+}
+
+
+def public_recovery(info):
+    """Never send arbitrary messages, container IDs or environment fields to monitors."""
+    if not isinstance(info, dict) or info.get("reason") not in (
+            "RESOURCE_REBUDGET_REQUIRED", "RESOURCE_CAPACITY_INSUFFICIENT", "RESOURCE_TRANSITION_PENDING",
+            "RESOURCE_PLAN_INVALID", "RESOURCE_INVENTORY_UNAVAILABLE"):
+        return {}
+    if not isinstance(info.get("action"), str) or info["action"] not in RECOVERY_STEPS:
+        return {}
+    if any(type(info.get(key)) is not int or info[key] <= 0 for key in ("recorded_bytes", "current_bytes")):
+        return {}
+    result = {key: info[key] for key in ("reason", "action", "recorded_bytes", "current_bytes")}
+    if isinstance(info.get("active_services"), list):
+        result["active_services"] = sorted(name for name in SERVICE_MEMORY_KEYS if name in info["active_services"])
+    if info["reason"] == "RESOURCE_REBUDGET_REQUIRED":
+        if (result["current_bytes"] >= result["recorded_bytes"] or result["current_bytes"] < MIN_RUNTIME_MEMORY_BYTES
+                or "active_services" not in result or len(result["active_services"]) != len(info["active_services"])
+                or result["action"] != ("stop_then_up" if result["active_services"] else "up")):
+            return {}
+    elif info["action"] != "review":
+        return {}
+    return result
+
+
+def resume_plan(env, memory):
+    """Pure calculation shared by preview and the stopped, locked write path."""
+    settings = {**env, POLICY_VERSION_KEY: "2", "USDB_RESOURCE_PHASE": "catchup"}
+    if memory < MIN_HOST_MEMORY_BYTES or env.get("USDB_RESOURCE_RUNTIME_BUDGET") in {"compact", "core-catchup", "runtime-ready"}:
+        settings["USDB_RESOURCE_RUNTIME_BUDGET"] = "core-catchup"
+    # Preserve the explicitly selected Ord policy across hardware changes and
+    # cold starts. Older nodes retain their previously released allocations.
+    if settings.get("USDB_ORD_RESOURCE_POLICY") != "adaptive-v2":
+        settings["USDB_ORD_RESOURCE_POLICY"] = "adaptive-v1"
+    desired = {**settings, **build_resource_plan(memory, "catchup", settings).environment()}
+    validate_resource_environment(desired, memory)
+    return desired
+
+
+def recovery_summary(recovery, *, include_guidance=True):
+    active = recovery.get("active_services")
+    recorded, current = recovery["recorded_bytes"], recovery["current_bytes"]
+    detail = (f"{recovery['reason']}: recorded={recorded}, current={current} bytes "
+              f"({recorded / 1e9:.2f} GB -> {current / 1e9:.2f} GB, {(current / recorded - 1):+.1%})")
+    if active is None:
+        detail += ", active containers unknown"
+    elif active:
+        detail += f", containers are active: {', '.join(active)}"
+    else:
+        detail += ", no active containers"
+    return detail + (". " + recovery["guidance"] if include_guidance else "")
+
+
+def capacity_changed(env, memory):
+    """Only automatic resume candidates may migrate to the runtime budget."""
+    if resource_mode(env) != "auto" or not chain_resources_ready(env):
+        return False
+    raw = env.get("USDB_RESOURCE_HOST_MEMORY_BYTES", "")
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
+        return False  # Preserve the normal configuration validator's diagnostic.
+    recorded = int(raw)
+    return recorded > 0 and (memory < MIN_RUNTIME_MEMORY_BYTES or
+                             not same_host_memory_capacity(recorded, memory))
+
+
+def assess_recovery(env, memory, state, observed):
+    """Return public evidence separately from the private candidate environment."""
+    recorded = int(env["USDB_RESOURCE_HOST_MEMORY_BYTES"])
+    info = dict(recorded_bytes=recorded, current_bytes=memory)
+    active = []
+    if observed is not None:
+        for name, item in observed.items():
+            if (name not in SERVICE_MEMORY_KEYS or not isinstance(item, dict)
+                    or not isinstance(item.get("state"), str)
+                    or item["state"] not in ACTIVE | {"exited", "dead", "created"}):
+                observed = None
+                break
+            if item["state"] in ACTIVE:
+                active.append(name)
+        if observed is not None:
+            info["active_services"] = sorted(active)
+    if state.get("pending") or state.get("recover_services"):
+        return dict(info, reason="RESOURCE_TRANSITION_PENDING", action="review",
+                    guidance="Restore the original capacity and finish the pending resource transition "
+                             "before changing the host memory budget."), None
+    if memory >= recorded and memory >= MIN_RUNTIME_MEMORY_BYTES:
+        return None, None
+    try:
+        # Do not hide manual changes to a recorded automatic plan by recomputing it.
+        validate_resource_environment(env)
+    except ValueError:
+        return dict(info, reason="RESOURCE_PLAN_INVALID", action="review",
+                    guidance="Check the recorded automatic plan and configured limits before stopping services."), None
+    try:
+        desired = resume_plan(env, memory)
+    except ResourceCapacityError as error:
+        return dict(info, reason="RESOURCE_CAPACITY_INSUFFICIENT", action="review",
+                    guidance=f"{error}. Restore sufficient memory before stopping services."), None
+    except ValueError:
+        return dict(info, reason="RESOURCE_PLAN_INVALID", action="review",
+                    guidance="Review the configured resource policy and limits before stopping services."), None
+    if observed is None:
+        return dict(info, reason="RESOURCE_INVENTORY_UNAVAILABLE", action="review",
+                    guidance="Container inventory is uncertain. Check Docker before planning a restart."), None
+    action = "stop_then_up" if active else "up"
+    return dict(info, reason="RESOURCE_REBUDGET_REQUIRED", runtime_budget=desired["USDB_RESOURCE_RUNTIME_BUDGET"],
+                action=action, guidance=RECOVERY_STEPS[action]), desired
+
+
+def inspect_recovery(layout, node, env, memory):
+    """Read-only preview. Unknown Docker state must never look like a stopped node."""
+    if not capacity_changed(env, memory):
+        return None, None
+    state = node._read_resource_state(layout)
+    if (memory >= int(env["USDB_RESOURCE_HOST_MEMORY_BYTES"]) and memory >= MIN_RUNTIME_MEMORY_BYTES
+            and not state.get("pending") and not state.get("recover_services")):
+        return None, None
+    try:
+        observed = node._resource_containers(layout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        observed = None
+    return assess_recovery(env, memory, state, observed)
 
 
 def prepare_for_up(layout, node):
@@ -45,37 +184,43 @@ def _prepare_for_up_locked(layout, node):
     same_capacity = same_host_memory_capacity(int(env.get("USDB_RESOURCE_HOST_MEMORY_BYTES", "0")), memory)
     migrate_compact = (runtime_policy(env) and env.get("USDB_RESOURCE_PHASE") == "catchup"
                        and env.get("USDB_RESOURCE_RUNTIME_BUDGET") == "compact")
-    needs = (not runtime_policy(env) or not same_capacity
+    needs = (not runtime_policy(env) or not same_capacity or memory < MIN_RUNTIME_MEMORY_BYTES
              or env.get("USDB_RESOURCE_PHASE") == "steady" or migrate_compact
              or env.get("USDB_RESOURCE_RUNTIME_BUDGET") == "runtime-ready")
     if not needs:
         return False
     # Unavailable Docker observations must never masquerade as an empty host.
-    observed = node._resource_containers(layout)
     state = node._read_resource_state(layout)
+    changed = capacity_changed(env, memory)
+    try:
+        observed = node._resource_containers(layout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A transient Docker failure must not mask a known permanent blocker.
+        if changed:
+            recovery, _ = assess_recovery(env, memory, state, None)
+            if recovery and recovery["reason"] != "RESOURCE_INVENTORY_UNAVAILABLE":
+                raise ResourceActionRequired(recovery) from None
+        raise
+    desired = None
+    if changed:
+        recovery, desired = assess_recovery(env, memory, state, observed)
+        if recovery and recovery["reason"] == "RESOURCE_INVENTORY_UNAVAILABLE":
+            raise ValueError(recovery_summary(recovery))  # transient, let systemd retry
+        if recovery and recovery["action"] != "up":
+            raise ResourceActionRequired(recovery)
     if state.get("pending") or state.get("recover_services"):
         if same_capacity:
             validate_resource_environment(env, memory)
             return False  # Resume the journal's original plan before considering migration.
         raise ValueError("finish the pending resource transition before changing the host memory budget")
     if any(item["state"] not in {"exited", "dead", "created"} for item in observed.values()):
-        if not same_capacity and int(env.get("USDB_RESOURCE_HOST_MEMORY_BYTES", "0")) > memory:
-            raise ValueError("effective host memory decreased while containers are active; run usdb-node down before rebudgeting")
         validate_resource_environment(env, memory)
         if migrate_compact and same_capacity:
             apply_plan(layout, node, "catchup", runtime_budget="core-catchup", output_to_stderr=True)
             print("RESOURCE_REBUDGETED: Core catch-up receives unused runtime capacity", file=sys.stderr)
             return True
         return False
-    settings = {**env, POLICY_VERSION_KEY: "2", "USDB_RESOURCE_PHASE": "catchup"}
-    if memory < MIN_HOST_MEMORY_BYTES or env.get("USDB_RESOURCE_RUNTIME_BUDGET") in {"compact", "core-catchup", "runtime-ready"}:
-        settings["USDB_RESOURCE_RUNTIME_BUDGET"] = "core-catchup"
-    # Preserve the explicitly selected Ord policy across hardware changes and
-    # cold starts. Older nodes retain their previously released allocations.
-    if settings.get("USDB_ORD_RESOURCE_POLICY") != "adaptive-v2":
-        settings["USDB_ORD_RESOURCE_POLICY"] = "adaptive-v1"
-    desired = {**settings, **build_resource_plan(memory, "catchup", settings).environment()}
-    validate_resource_environment(desired, memory)
+    desired = desired or resume_plan(env, memory)
     original = layout.node_env.read_text(encoding="utf-8")
     node._atomic_write_private(layout.node_env, node.upsert_env(original, desired))
     node._resource_state_path(layout).unlink(missing_ok=True)

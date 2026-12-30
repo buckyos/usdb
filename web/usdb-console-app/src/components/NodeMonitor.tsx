@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { MintingBackend } from './MintingBackend'
+import { ResourceRecovery } from './ResourceRecovery'
 import { HostResources } from './HostResources'
 import { NotificationSettings } from './NotificationSettings'
 import { useI18n } from '../i18n/provider'
@@ -71,6 +72,9 @@ export function NodeMonitor({ snapshot }: { snapshot?: MonitorSnapshot }) {
           <p className="mt-2 break-all">ID: {show(event.event_id)} · {zh ? '发生时间' : 'Detected'}: {show(event.detected_at)}</p>
           {event.evidence_status !== 'available' && <p>{zh ? '事故文件存在，但详情无效或不可读取；不能据此忽略停机标记。' : 'The marker exists but its details are invalid or unreadable; the halt remains in effect.'}</p>}
         </div>)}
+        {fresh && report.resources?.recovery && !report.observations?.incidents.events.length &&
+          report.observations?.incidents.status !== 'unavailable' &&
+          <ResourceRecovery info={report.resources.recovery} />}
         <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-sm">
           {[
             [zh ? '网络 / 节点角色' : 'Network / node role', `${show(report.network?.name)} / ${monitorValue('roles', report.node_role, t)}`],

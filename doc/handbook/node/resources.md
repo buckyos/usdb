@@ -141,6 +141,25 @@ usdb-node set-resource-policy --mode auto --storage-profile slow-disk --memory-p
 
 完整预算、阶段判定和中断恢复见[资源策略说明](../../publish/usdb-node-resource-policy.md)。
 
+### VM 已缩容，Docker 先恢复了容器
+
+已进入运行阶段的自动预算节点，重启时可能出现控制器受阻、部分容器仍在同步的情况。
+先用 `usdb-node resources` 核对原预算、当前有效内存、活动容器和试算结果。
+`usdb-node status --watch` 可以独立核对区块高度和健康检查。两条命令都不会更改配置。
+
+| 检查结果 | 处理 |
+| --- | --- |
+| `RESOURCE_REBUDGET_REQUIRED`，`stop_then_up` | 新预算试算通过。安排维护窗口执行 `usdb-node down`，服务会短时中断。确认包括 Bitcoin 在内的节点容器全部停止，重新运行 `usdb-node resources` 核对结果 |
+| `RESOURCE_REBUDGET_REQUIRED`，`up` | 节点容器已停止。执行 `usdb-node up`，工具会在操作锁内重新检查并写入新预算 |
+| `RESOURCE_CAPACITY_INSUFFICIENT` | 先恢复足够的有效内存，核对虚拟机内存下限、cgroup 和外部服务预留 |
+| `RESOURCE_TRANSITION_PENDING` | 恢复原容量并完成未结束的资源切换，保留恢复记录 |
+| `RESOURCE_PLAN_INVALID` | 核对自动预算、各服务上限及配置改动 |
+| `RESOURCE_INVENTORY_UNAVAILABLE` | 暂时无法确认容器状态，先检查 Docker 状态和访问权限 |
+
+不要使用 `down --keep-bitcoin` 进行缩容恢复。恢复后用 `usdb-node controller status` 确认控制器状态，
+用 `usdb-node resources` 确认预算容量已更新，用 `usdb-node status --watch` 持续核对原链数据和高度。
+监控需要连续有效的健康记录才会解除告警。已有数据盘只读或持久事故时，优先处理事故。
+
 ### 重启后的容量统计波动
 
 自动预算保存配置时的有效容量，不以瞬时 `MemAvailable` 重算。重启或内核变化可能导致 `MemTotal` 出现很小的变化。
@@ -148,7 +167,7 @@ usdb-node set-resource-policy --mode auto --storage-profile slow-disk --memory-p
 仍能容纳于当前实际容量，且当前阶段的 16/32 GB 最低要求仍满足。
 
 满足这些条件时，运行中的节点不会因几 KiB 的变化被判为容量缩水，不重写配置或重启容器；
-正在进行的资源切换沿用原计划与恢复记录。真正缩容、预留不足或自动预算被手动修改时仍拒绝继续，并提示停机后重算。
+正在进行的资源切换沿用原计划与恢复记录。真正缩容、预留不足或自动预算被手动修改时按上表分情况处理。
 该容差不用于放宽容器内存上限，也不允许超额分配。停机后的正常恢复仍按既有流程重新规划所需阶段。
 
 ## 文件缓存与后台资源竞争

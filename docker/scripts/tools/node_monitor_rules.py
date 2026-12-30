@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import node_observation
 import bitcoin_startup_progress
+from node_resource_lifecycle import RECOVERY_STEPS, public_recovery
 
 DEFAULTS = dict(interval_secs=30, sample_timeout_secs=25, startup_grace_secs=120,
                 warning_after_secs=120, critical_after_secs=600, recovery_after_secs=60,
@@ -255,10 +256,16 @@ def evaluate(store, report, at, config):
         historical_manual = (controller.get("display_state") in {"idle", "waiting_for_seed"}
                              and controller.get("result") == "exit-code"
                              and controller.get("exit_code") == 1 and controller.get("exit_status") == 2)
+        recovery = public_recovery((report.get("resources") or {}).get("recovery"))
+        evidence = {"exit_code": node_observation.quantity(controller.get("exit_code")),
+                    "exit_status": node_observation.quantity(controller.get("exit_status"))}
+        if recovery:
+            evidence.update(recovery, guidance=RECOVERY_STEPS[recovery["action"]])
+            historical_manual = False
         condition("controller:health", "controller", "CONTROLLER_FAILED",
                   None if not available or warming or controller_state not in {"failed", "active", "inactive"}
                   else controller_state == "failed" and not historical_manual,
-                  evidence={"exit_code": node_observation.quantity(controller.get("exit_code"))})
+                  evidence=evidence)
         for service, component, active in (("control_plane", components.get("control_plane", {}), True),
                                           ("ord", report.get("minting", {}), report.get("minting", {}).get("enabled") is True)):
             state = component.get("state")

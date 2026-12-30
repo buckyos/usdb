@@ -716,7 +716,7 @@ def collect_native_progress(layout, *, controller_state: str | None = None, life
     if lifecycle:
         resources, resource_waiting = {}, lifecycle["overall_state"] == "STARTING"
     else:
-        resources, resource_waiting = node._resource_progress(layout, env, services, components)
+        resources, resource_waiting = node._resource_progress(layout, env, services if services_available else None, components)
     if waiting_details is not None and gate is None and chain["state"] in {"WAITING", "STARTING"}:
         # Managed restart annotations must not hide the upstream gate still pending.
         prefix = chain["detail"] + "; " if chain["state"] == "STARTING" else ""

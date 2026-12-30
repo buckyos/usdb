@@ -221,6 +221,30 @@ class RuleTests(unittest.TestCase):
                 firing = any(a["service"] == "balance_history" and a["severity"] == "critical" for a in f.store.alerts())
                 self.assertEqual(firing, not fresh_journal)
 
+    def test_resource_conflict_keeps_manual_exit_visible_until_controller_recovery(self):
+        with MonitorFixture() as f:
+            for seconds in (0, 1, 3, 5):
+                at = BASE + seconds * 1000
+                value = report(at)
+                value["controller"] = dict(runtime_state="failed", display_state="idle",
+                                           result="exit-code", exit_code=1, exit_status=2)
+                value["resources"] = dict(recovery=dict(reason="RESOURCE_REBUDGET_REQUIRED",
+                    action="stop_then_up", current_bytes=17259466752, recorded_bytes=21999050752,
+                    active_services=["btc-node"], guidance="PRIVATE", secret="PRIVATE"))
+                projected = project(value, at)
+                self.assertNotIn("PRIVATE", json.dumps(projected))
+                rules.evaluate(f.store, projected, at, f.settings)
+            alert, = [a for a in f.store.alerts() if a["code"] == "CONTROLLER_FAILED"]
+            self.assertEqual(alert["evidence"], dict(exit_code=1, exit_status=2, action="stop_then_up",
+                reason="RESOURCE_REBUDGET_REQUIRED", current_bytes=17259466752,
+                recorded_bytes=21999050752, active_services=["btc-node"], guidance=rules.RECOVERY_STEPS["stop_then_up"]))
+            for seconds in (6, 9):
+                at = BASE + seconds * 1000
+                value = report(at)
+                value["controller"] = dict(runtime_state="active")
+                rules.evaluate(f.store, project(value, at), at, f.settings)
+            self.assertFalse(any(a["code"] == "CONTROLLER_FAILED" for a in f.store.alerts()))
+
     def test_controller_manual_seed_wait_does_not_fire_failure_alert(self):
         for display, exit_status, expected in (("waiting_for_seed", 2, False), ("idle", 2, False),
                                               ("failed", 1, True), ("manual_action", 2, True),

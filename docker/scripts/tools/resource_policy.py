@@ -308,6 +308,10 @@ def _ord_adaptive_v2_plan(host_memory: int, phase: str, env: dict[str, str]) -> 
     return replace(plan, ord_resource_policy="adaptive-v2")
 
 
+class ResourceCapacityError(ValueError):
+    """The effective capacity cannot cover required service and system minima."""
+
+
 def _runtime_plan(host_memory: int, phase: str, env: dict[str, str]) -> ResourcePlan:
     """Bound incremental/restart work with service floors, not bootstrap proportions.
 
@@ -315,7 +319,7 @@ def _runtime_plan(host_memory: int, phase: str, env: dict[str, str]) -> Resource
     allocations; spare RAM stays available to the host after catch-up completes.
     """
     if host_memory < MIN_RUNTIME_MEMORY_BYTES:
-        raise ValueError("runtime resources require at least 16 GB of effective host memory")
+        raise ResourceCapacityError("runtime resources require at least 16 GB of effective host memory")
     external = external_services_budget(env)
     usable = host_memory - external
     profile = env.get("USDB_STORAGE_PROFILE")
@@ -347,7 +351,7 @@ def _runtime_plan(host_memory: int, phase: str, env: dict[str, str]) -> Resource
         limits[key] = floor
     remaining = (usable - reserve - sum(limits.values())) // MIB * MIB
     if remaining < 0:
-        raise ValueError("runtime service minima plus system/external reserve exceed effective host memory")
+        raise ResourceCapacityError("runtime service minima plus system/external reserve exceed effective host memory")
     for key, floor, desired in services:
         extra = min(remaining, (desired - floor) // MIB * MIB)
         limits[key] += extra
