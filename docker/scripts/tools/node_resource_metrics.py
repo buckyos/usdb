@@ -22,6 +22,7 @@ SERIALIZE_RESERVE_SECS = 0.5
 BITCOIN_STATUS_METHODS = ("getblockchaininfo", "getnetworkinfo", "getchainstates",
                           "getblockhash", "getblockheader", "getindexinfo")
 PROBE_ACTIONS = {("run_testnet_bitcoin.sh", "progress"): "bitcoin",
+                 ("run_testnet_bitcoin.sh", "status"): "bitcoin",
                  ("run_testnet_bitcoin.sh", "data-progress"): "bitcoin",
                  ("run_testnet_runtime.sh", "data-status"): "balance_history",
                  ("run_testnet_runtime.sh", "indexer-status"): "usdb_indexer"}
@@ -96,17 +97,19 @@ def trace_helper(function):
     def measured(layout, helper, arguments, **kwargs):
         values = PROBES.get()
         service = PROBE_ACTIONS.get((helper, arguments[0] if arguments else ""))
-        if values is None or service is None:
+        if values is None:
             return function(layout, helper, arguments, **kwargs)
         started, at, outcome = time.monotonic(), now_ms(), "failed"
         diagnostics = {}
         try:
             if DEADLINE.get() is not None:
                 try:
-                    kwargs["command_timeout_secs"] = remaining(kwargs.get("command_timeout_secs") or 22)
+                    kwargs["command_timeout_secs"] = remaining(kwargs.get("command_timeout_secs") or (22 if service else 8))
                 except TimeoutError:
                     raise subprocess.TimeoutExpired(helper, 0) from None
             result = function(layout, helper, arguments, **kwargs)
+            if service is None:
+                return result
             outcome = helper_outcome(result, service)
             if service == "bitcoin":
                 diagnostics = bitcoin_probe_diagnostics(result)
@@ -115,7 +118,7 @@ def trace_helper(function):
             outcome = "timeout"
             raise
         finally:
-            if len(values) < 32:
+            if service is not None and len(values) < 32:
                 values.append(dict(service=service, operation=arguments[0], started_at_ms=at,
                                    duration_ms=round((time.monotonic() - started) * 1000), outcome=outcome, **diagnostics))
     return measured

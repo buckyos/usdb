@@ -89,7 +89,9 @@ from resource_policy import (  # noqa: E402
 )
 from node_progress_timing import ProgressTiming, service_elapsed  # noqa: E402
 import node_observation  # noqa: E402
-from node_resource_metrics import trace_helper, trace_chain_rpc  # noqa: E402
+from node_resource_metrics import (  # noqa: E402
+    SERIALIZE_RESERVE_SECS, capture_probes, remaining, trace_helper, trace_chain_rpc,
+)
 from node_progress_render import (  # noqa: E402
     duration_text as _duration_text,
     human_size as _human_size,
@@ -2761,7 +2763,7 @@ def _resource_containers(layout: ReleaseLayout) -> dict[str, dict[str, Any]]:
     if not ids:
         return {}
     result = subprocess.run(["docker", "inspect", *ids], check=True, capture_output=True,
-                            text=True, timeout=15)
+                            text=True, timeout=remaining(15))
     containers = {}
     for item in json.loads(result.stdout):
         service = item["Config"].get("Labels", {}).get("com.docker.compose.service")
@@ -4006,7 +4008,7 @@ def _collect_compose_services(
             result = subprocess.run(
                 ["docker", "inspect", "--format", "{{json .State}}", *inspect_ids],
                 check=True, capture_output=True, text=True,
-                timeout=command_timeout_secs if command_timeout_secs is not None else 8,
+                timeout=remaining(command_timeout_secs if command_timeout_secs is not None else 8),
             )
             states = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             if len(states) != len(inspect_ids):
@@ -4031,7 +4033,7 @@ def _collect_compose_services(
                  '"restart_count":{{json .RestartCount}},"oom_killed":{{json .State.OOMKilled}},'
                  '"memory_limit_bytes":{{json .HostConfig.Memory}}}', *timing_ids],
                 check=True, capture_output=True, text=True,
-                timeout=command_timeout_secs if command_timeout_secs is not None else 8,
+                timeout=remaining(command_timeout_secs if command_timeout_secs is not None else 8),
             )
             observations = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             if len(observations) == len(timing_ids):
@@ -4051,9 +4053,9 @@ def _collect_compose_services(
     return services
 
 
-def _runtime_lifecycle_status(layout: ReleaseLayout) -> dict[str, Any]:
+def _runtime_lifecycle_status(layout: ReleaseLayout, *, native_results=None) -> dict[str, Any]:
     try:
-        services = _collect_compose_services(layout)
+        services = _collect_compose_services(layout, include_started_at=native_results is not None)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {
             "state": "unavailable",
@@ -4108,7 +4110,8 @@ def _runtime_lifecycle_status(layout: ReleaseLayout) -> dict[str, Any]:
         }
         bitcoin = services.get("btc-node")
         if (
-            bitcoin is not None
+            native_results is None
+            and bitcoin is not None
             and bitcoin["state"] == "running"
             and bitcoin["health"] == "unhealthy"
         ):
@@ -4129,15 +4132,40 @@ def _runtime_lifecycle_status(layout: ReleaseLayout) -> dict[str, Any]:
         ("usdb-indexer", "run_testnet_runtime.sh", ["indexer-status"]),
     )
     readiness: dict[str, str] = {}
+    bitcoin_wait = None
+    if native_results is not None:
+        from assumeutxo_node import parse_lifecycle_probe
+        # Complete the independent local observations before the potentially
+        # slow Core probe. Startup gates outside a status read keep their order.
+        readiness_commands = (*readiness_commands[1:], readiness_commands[0])
     for service, helper, arguments in readiness_commands:
-        result = run_helper(
-            layout,
-            helper,
-            arguments,
-            check=False,
-            capture_output=True,
-        )
-        readiness[service] = "ready" if result.returncode == 0 else "not_ready"
+        timeout = (22 if service == "btc-node" else 8) if native_results is not None else None
+        try:
+            result = run_helper(layout, helper, arguments, check=False, capture_output=True,
+                                command_timeout_secs=timeout)
+        except subprocess.TimeoutExpired:
+            if native_results is None:
+                raise
+            readiness[service] = "timeout"
+            native_results[service] = parse_lifecycle_probe(service, None)
+            continue
+        ready = result.returncode == 0
+        if native_results is not None:
+            parsed = native_results[service] = parse_lifecycle_probe(service, result)
+            if service != "btc-node" and parsed[0] is not None:
+                # Preserve the actual sample time across a potentially slow Core probe.
+                parsed[0]["observed_at"] = node_observation.now()
+            if service == "btc-node":
+                failure = parsed.get("rpc_failure")
+                if (parsed.get("error_kind") == "rpc_unavailable" and isinstance(failure, dict)
+                        and failure.get("kind") == "warmup" and failure.get("code") == -28):
+                    bitcoin_wait = "initializing"
+                elif (parsed.get("rpc_available") is True and parsed.get("tip_ready") is False
+                        and type(parsed.get("active_height")) is int and type(parsed.get("headers")) is int
+                        and 0 <= parsed["active_height"] < parsed["headers"]):
+                    bitcoin_wait = "catching_up"
+            ready = ready and (parsed.get("tip_ready") is True if service == "btc-node" else parsed[1] is None)
+        readiness[service] = "ready" if ready else "not_ready"
     failed = [service for service, state in readiness.items() if state != "ready"]
     if failed:
         return {
@@ -4145,6 +4173,7 @@ def _runtime_lifecycle_status(layout: ReleaseLayout) -> dict[str, Any]:
             "summary": f"service readiness checks failed: {', '.join(failed)}",
             "services": services,
             "readiness": readiness,
+            **({"bitcoin_wait": bitcoin_wait} if bitcoin_wait else {}),
         }
     return {
         "state": "ready",
@@ -4579,6 +4608,11 @@ def _read_service_readiness(
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, str(error)
+    return _parse_service_readiness(result, expected_service)
+
+
+def _parse_service_readiness(result, expected_service):
+    """Apply the same service and type checks to a same-round lifecycle response."""
     if result.returncode != 0:
         detail = (result.stderr or "").strip().splitlines()
         return None, detail[-1] if detail else "readiness RPC is unavailable"
@@ -4772,6 +4806,8 @@ def _chain_component(
     layout: ReleaseLayout,
     env: dict[str, str],
     service: dict[str, Any] | None,
+    *,
+    chain_view=None,
 ) -> dict[str, Any]:
     import usdb_peers
     try:
@@ -4789,30 +4825,14 @@ def _chain_component(
     if container_state is not None:
         return container_state
     try:
-        results = _json_rpc_batch(
-            _host_rpc_url(env, "USDB_HTTP_BIND_ADDRESS", "USDB_HTTP_BIND_PORT", 8545),
-            (
-                ("eth_chainId", []),
-                ("eth_getBlockByNumber", ["0x0", False]),
-                ("eth_syncing", []),
-                ("net_peerCount", []),
-            ),
-        )
-        chain_id = _hex_quantity(results["eth_chainId"], "eth_chainId")
-        peer_count = _hex_quantity(results["net_peerCount"], "net_peerCount")
-        genesis = results["eth_getBlockByNumber"]
-        if not isinstance(genesis, dict) or not isinstance(genesis.get("hash"), str):
-            raise ValueError("USDB chain genesis block is unavailable")
-        expected_chain_id = layout.network_identity["chain_id"]
-        expected_genesis = layout.network_identity["genesis_block_hash"]
-        if chain_id != expected_chain_id or genesis["hash"].lower() != expected_genesis.lower():
-            return _component_progress(
-                "usdb_chain",
-                "BLOCKED",
-                "chain identity differs from the release manifest",
-            )
-        # Read height and hash from the same block object, including same-height reorgs.
-        # Use a separate batch because the batch helper keys results by RPC method.
+        # The mining observer already validated the genesis, network and node ID.
+        # A new latest block is still required for a matching height and hash.
+        if chain_view is not None:
+            syncing, peer_count = chain_view["syncing"], chain_view["peers"]
+        else:
+            syncing, peer_count = _chain_sync_view(layout, env)
+        if peer_count is None:
+            return _component_progress("usdb_chain", "BLOCKED", "chain identity differs from the release manifest")
         latest = _json_rpc_batch(
             _host_rpc_url(env, "USDB_HTTP_BIND_ADDRESS", "USDB_HTTP_BIND_PORT", 8545),
             (("eth_getBlockByNumber", ["latest", False]),),
@@ -4823,9 +4843,9 @@ def _chain_component(
         head = {"number": block_number, "hash": latest["hash"].lower()}
         if "timestamp" in latest:
             head["timestamp"] = _hex_quantity(latest["timestamp"], "latest block timestamp")
-        syncing = results["eth_syncing"]
         if syncing is False:
-            state, reason, detail = usdb_peers.membership(layout, env, syncing=syncing, peer_count=peer_count)
+            state, reason, detail = usdb_peers.membership(layout, env, syncing=syncing, peer_count=peer_count,
+                                                        node_id=chain_view.get("node_id") if chain_view else None)
             return {**_component_progress(
                 "usdb_chain",
                 state,
@@ -4845,6 +4865,22 @@ def _chain_component(
         ), "head": head, "peer_count": peer_count}
     except ValueError as error:
         return {**_component_progress("usdb_chain", "STARTING", str(error)), "observation_unavailable": True}
+
+
+def _chain_sync_view(layout, env):
+    results = _json_rpc_batch(
+        _host_rpc_url(env, "USDB_HTTP_BIND_ADDRESS", "USDB_HTTP_BIND_PORT", 8545),
+        (("eth_chainId", []), ("eth_getBlockByNumber", ["0x0", False]), ("eth_syncing", []), ("net_peerCount", [])),
+    )
+    chain_id = _hex_quantity(results["eth_chainId"], "eth_chainId")
+    peer_count = _hex_quantity(results["net_peerCount"], "net_peerCount")
+    genesis = results["eth_getBlockByNumber"]
+    if not isinstance(genesis, dict) or not isinstance(genesis.get("hash"), str):
+        raise ValueError("USDB chain genesis block is unavailable")
+    if (chain_id != layout.network_identity["chain_id"] or
+            genesis["hash"].lower() != layout.network_identity["genesis_block_hash"].lower()):
+        return None, None
+    return results["eth_syncing"], peer_count
 
 
 def _overall_progress_state(components: list[dict[str, Any]]) -> str:
@@ -5451,7 +5487,7 @@ def print_progress_status(
     if json_output and watch:
         raise ValueError("--progress-json and --watch cannot be combined")
     if not watch:
-        report = collect_node_progress(layout)
+        report = _bounded_status(layout, progress_only=True) if json_output else collect_node_progress(layout)
         if json_output:
             print(json.dumps(report, indent=2, sort_keys=True))
         else:
@@ -5624,17 +5660,29 @@ def _mining_status(layout: ReleaseLayout, *, native_sample=None) -> dict[str, An
     return usdb_mining.observe(layout, native_sample=native_sample, status_only=True)
 
 
-def collect_node_status(layout: ReleaseLayout) -> dict[str, Any]:
+def collect_node_status(layout: ReleaseLayout, *, include_progress=False) -> dict[str, Any]:
     """Keep durable incidents visible even when ordinary lifecycle probes stop early."""
-    report = _collect_node_status(layout)
+    results = {} if include_progress else None
+    report = _collect_node_status(layout, results=results)
     node_observation.attach(report, layout, sys.modules[__name__])
     if report["observations"]["incidents"]["events"]:
         _finish_node_status(report, "BLOCKED", additional_guidance=(
             "A durable deep BTC reorg incident requires operator review; preserve the recovery record.",))
+    if (include_progress and report["overall_state"] in {"READY", "AWAITING_PEERS", "DEGRADED", "STARTING"}
+            and report["checks"].get("snapshot", {}).get("state") == "native"
+            and "services" in report["checks"].get("runtime", {})):
+        # Keep raw helper output in this process. Export the monitor allowlist only.
+        from assumeutxo_node import collect_native_progress
+        import control_plane_monitor
+        progress = collect_native_progress(layout, controller_state="observed", lifecycle=report, results=results)
+        progress["network"] = report["network"]
+        node_observation.attach(progress, layout, sys.modules[__name__], read_incidents=False)
+        progress["observations"]["incidents"] = report["observations"]["incidents"]
+        report["progress"] = control_plane_monitor.project(progress, int(time.time() * 1000))
     return report
 
 
-def _collect_node_status(layout: ReleaseLayout) -> dict[str, Any]:
+def _collect_node_status(layout: ReleaseLayout, *, results=None) -> dict[str, Any]:
     checks: dict[str, dict[str, Any]] = {
         "release": {
             "state": "ok",
@@ -5748,8 +5796,9 @@ def _collect_node_status(layout: ReleaseLayout) -> dict[str, Any]:
         except (OSError, ValueError) as error:
             checks["resources"] = {"state": "invalid", "summary": str(error)}
             return _finish_node_status(report, "BLOCKED")
+    native_results = (results if results is not None else {}) if env.get("SNAPSHOT_MODE") == "assumeutxo" else None
     try:
-        runtime = _runtime_lifecycle_status(layout)
+        runtime = _runtime_lifecycle_status(layout, native_results=native_results)
     except (OSError, ValueError) as error:
         checks["runtime"] = {"state": "unavailable", "summary": str(error)}
         return _finish_node_status(
@@ -5766,7 +5815,8 @@ def _collect_node_status(layout: ReleaseLayout) -> dict[str, Any]:
         checks["peers"] = {"state": operation["phase"],
                            "summary": operation.get("error", "Applying persistent seed configuration")}
         return _finish_node_status(report, "BLOCKED" if operation.get("error") else "STARTING")
-    mining = _mining_status(layout) if runtime["state"] == "ready" else None
+    sample = (native_results["btc-node"], native_results["balance-history"]) if native_results else None
+    mining = _mining_status(layout, native_sample=sample) if runtime["state"] == "ready" else None
     if mining is not None:
         checks["mining"] = {**mining, "summary": mining.get("detail", "Runtime mining configuration observed")}
         if mining.get("drift") or mining.get("state") == "SWITCHING":
@@ -5876,8 +5926,34 @@ def _print_node_status_report(report: dict[str, Any]) -> None:
             print(f"  - {item}")
 
 
+def _bounded_status(layout, *, progress_only=False):
+    """Budget only read-only JSON commands. Never accept an external observation for a gate."""
+    start, observed = time.monotonic(), int(time.time() * 1000)
+    budget_ms = int(os.environ.get("USDB_STATUS_BUDGET_MS", "25000"))
+    if not 1 <= budget_ms <= 25000:
+        raise ValueError("USDB_STATUS_BUDGET_MS must be between 1 and 25000")
+    deadline = start + budget_ms / 1000
+    with capture_probes(deadline=deadline) as probes:
+        report = (collect_node_progress(layout) if progress_only else
+                  collect_node_status(layout, include_progress=os.environ.get("USDB_STATUS_INLINE_PROGRESS") == "1"))
+    end = time.monotonic()
+    exhausted = end >= deadline - SERIALIZE_RESERVE_SECS
+    report["collection"] = dict(started_at_ms=observed, duration_ms=round((end - start) * 1000),
+                                budget_ms=budget_ms, outcome="timeout" if exhausted else "completed")
+    report["probes"] = probes
+    if "progress" in report:
+        report["progress"].update(observed_at_ms=observed, probes=probes)
+    if exhausted and report["overall_state"] == "READY":
+        if progress_only:
+            report["overall_state"] = "UNAVAILABLE"
+        else:
+            _finish_node_status(report, "DEGRADED", additional_guidance=(
+                "The status sample exceeded its time budget. Retry before taking corrective action.",))
+    return report
+
+
 def print_status(layout: ReleaseLayout, *, json_output: bool = False) -> int:
-    report = collect_node_status(layout)
+    report = _bounded_status(layout) if json_output else collect_node_status(layout)
     if json_output:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:

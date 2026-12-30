@@ -102,6 +102,12 @@ class MiningActivityTests(unittest.TestCase):
         self.canonical_hash = None
         self.assertEqual(self.observe()["state"], "unavailable")
 
+    def test_spent_status_budget_skips_the_optional_log_probe(self):
+        with node.capture_probes(deadline=self.clock.return_value):
+            self.assertEqual(self.observe()["state"], "unavailable")
+        self.logs.assert_not_called()
+        self.rpc.assert_not_called()
+
     def test_probe_budget_limits_followup_calls(self):
         def slow(*args, **kwargs):
             result = self.rpc_response(*args, **kwargs)

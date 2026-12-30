@@ -299,6 +299,112 @@ class NativeBundleTests(unittest.TestCase):
                     self.assertNotIn("display_state", bitcoin)
                     self.assertEqual(report["overall_state"], "FAILED")
 
+    def test_json_commands_share_one_deadline_and_never_restart_a_spent_probe(self):
+        import node_resource_metrics as metrics
+        clock, timeouts = [100.0], []
+
+        @metrics.trace_helper
+        def probe(layout, helper, args, **kwargs):
+            timeouts.append(kwargs["command_timeout_secs"])
+            clock[0] += timeouts[-1]
+            return subprocess.CompletedProcess([], 0, "{}")
+
+        def collect(layout, **kwargs):
+            probe(layout, "run_testnet_runtime.sh", ["ps"], command_timeout_secs=1)
+            probe(layout, "run_testnet_bitcoin.sh", ["status"], command_timeout_secs=22)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                probe(layout, "run_testnet_runtime.sh", ["data-status"])
+            return dict(overall_state="READY", checks={})
+
+        with mock.patch.dict(os.environ, USDB_STATUS_BUDGET_MS="4000"), \
+             mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(node, "collect_node_status", collect), mock.patch.object(node, "collect_node_progress", collect):
+            for progress in (False, True):
+                timeouts.clear()
+                value = node._bounded_status(None, progress_only=progress)
+                self.assertEqual(timeouts, [1, 2.5])
+                self.assertEqual(value["probes"][-1]["outcome"], "timeout")
+                self.assertEqual(value["collection"]["duration_ms"], 3500)
+                self.assertEqual(value["collection"]["outcome"], "timeout")
+                self.assertNotEqual(value["overall_state"], "READY")
+                self.assertIsNone(metrics.DEADLINE.get())
+                self.assertIsNone(metrics.PROBES.get())
+
+    def test_lifecycle_and_inline_progress_share_one_native_sample_even_on_timeout(self):
+        import node_resource_metrics as metrics
+        from common.bitcoin_readiness import READY, failed_rpc
+        layout = native_kit(self.root)
+        self.configure(layout)
+        services = {name: dict(state="running", health="healthy") for name in node.CORE_RUNTIME_SERVICES}
+        services["btc-snapshot-bootstrap"] = dict(state="exited", exit_code=0)
+        calls = []
+
+        @metrics.trace_helper
+        def helper(layout, script, args, **kwargs):
+            calls.append(args[0])
+            self.assertLessEqual(kwargs["command_timeout_secs"], 22)
+            if args[0] == "status":
+                if mode == "helper_timeout":
+                    raise subprocess.TimeoutExpired(script, 22)
+                core = dict(READY, active_height=982302, headers=982302)
+                if mode == "rpc_timeout":
+                    core = failed_rpc()
+                elif mode == "catching_up":
+                    core.update(tip_ready=False, headers=982310)
+                elif mode == "initializing":
+                    core = failed_rpc("warmup", -28)
+                return subprocess.CompletedProcess([], int(mode != "ready"), json.dumps(core))
+            service = {"data-status": "balance-history", "indexer-status": "usdb-indexer"}[args[0]]
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(service=service, consensus_ready=True,
+                current=982292, total=982292, phase="Indexing", message="SECRET")))
+
+        def rpc(url, requests):
+            if requests == (("eth_getBlockByNumber", ["latest", False]),):
+                return {"eth_getBlockByNumber": dict(number="0x347", hash="0x" + "a" * 64)}
+            self.assertNotEqual(mode, "ready", "do not repeat the same chain identity and sync checks")
+            return dict(eth_chainId=hex(layout.network_identity["chain_id"]), net_peerCount="0x2",
+                        eth_syncing=False, eth_getBlockByNumber=dict(hash=layout.network_identity["genesis_block_hash"]))
+
+        chain = dict(syncing=False, peers=2, node_id="f" * 64)
+        services["btc-node"].update(container_id="a" * 64, details_available=True, oom_killed=False,
+                                    started_at=node.datetime.fromtimestamp(time.time() - 15, node.timezone.utc).isoformat())
+        for mode in ("ready", "rpc_timeout", "helper_timeout", "initializing", "catching_up", "ready"):
+            calls.clear()
+            out = io.StringIO()
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, USDB_STATUS_INLINE_PROGRESS="1"), \
+                 mock.patch.object(node, "_collect_compose_services", return_value=services) as inventory, \
+                 mock.patch.object(node, "run_helper", helper), mock.patch.object(node, "resource_mode", return_value="manual"), \
+                 mock.patch.object(node, "_json_rpc_batch", side_effect=rpc) as batch, \
+                 mock.patch("usdb_peers.membership", return_value=("READY", "CONNECTED", "SECRET")), \
+                 mock.patch.object(node, "_mining_status", return_value={"state": "DISABLED", "chain": chain}) as mining, \
+                 mock.patch.object(node.node_observation, "observe_incidents", return_value=dict(status="available", events=[])), \
+                 mock.patch("node_controller_status.inspect_controller", return_value={"state": "idle"}), redirect_stdout(out):
+                node.print_status(layout, json_output=True)
+            value = json.loads(out.getvalue())
+            self.assertEqual(calls, ["data-status", "indexer-status", "status"])
+            inventory.assert_called_once()
+            progress = value["progress"]
+            self.assertNotIn("SECRET", json.dumps(progress))
+            items = {c["id"]: c for c in progress["components"]}
+            self.assertEqual(items["balance_history"]["current"], 982292)
+            self.assertEqual(items["usdb_chain"]["current"], 839)
+            self.assertEqual(batch.call_count, 1 if mode == "ready" else 2)
+            self.assertIsNone(metrics.DEADLINE.get())
+            if mode == "ready":
+                core, (bh, error) = mining.call_args.kwargs["native_sample"]
+                self.assertEqual((core["active_height"], bh["current"], error), (982302, 982292, None))
+                self.assertEqual(items["bitcoin"]["current"], 982302)
+            elif mode in ("initializing", "catching_up"):
+                mining.assert_not_called()
+                self.assertEqual(value["checks"]["runtime"]["bitcoin_wait"], mode)
+                self.assertEqual(items["bitcoin"]["state"], "STARTING" if mode == "initializing" else "SYNCING")
+            else:
+                mining.assert_not_called()
+                self.assertEqual(value["overall_state"], "DEGRADED")
+                self.assertEqual(value["probes"][-1]["outcome"], "timeout")
+                self.assertNotIn("current", items["bitcoin"])
+                self.assertEqual(items["bitcoin"]["progress_phase"], "rpc_timeout" if mode == "rpc_timeout" else "probe_timeout")
+
     def test_monitor_checkpoints_independent_heights_and_reuses_native_probe_once(self):
         import control_plane_monitor
         import node_resource_metrics

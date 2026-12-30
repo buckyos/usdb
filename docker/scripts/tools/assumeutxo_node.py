@@ -12,7 +12,7 @@ import time
 
 import usdb_node as node
 import bitcoin_startup_progress
-from node_resource_metrics import CHECKPOINT
+from node_resource_metrics import CHECKPOINT, DEADLINE
 from bitcoin_import_progress import read_import_progress, timestamp
 from bitcoin_release import UTXO_SIZE
 
@@ -74,8 +74,13 @@ def core_progress(layout, *, command_timeout_secs: float = 22) -> dict:
     # without consuming the monitor's entire default 25s collection window.
     result = node.run_helper(layout, "run_testnet_bitcoin.sh", ["progress"], check=False,
                              capture_output=True, command_timeout_secs=command_timeout_secs)
+    return parse_core_progress(result)
+
+
+def parse_core_progress(result):
+    """Native status and progress both use the same --require-tip response."""
     try:
-        value = json.loads(result.stdout)
+        value = json.loads(result.stdout or "")
     except ValueError:
         return dict(bootstrap_ready=False, tip_ready=False, error_kind="probe_failed",
                     error="Native Bitcoin readiness helper returned invalid JSON", probe_exit_code=result.returncode)
@@ -468,51 +473,73 @@ INDEX_PROBES = (("balance_history", "balance-history", "data-status"),
                 ("usdb_indexer", "usdb-indexer", "indexer-status"))
 
 
-def _independent_progress(layout, env, services, checkpoint=None):
+def parse_lifecycle_probe(service, result):
+    """Keep only the parsed same-round result. A timeout is evidence, not a cache miss."""
+    if service == "btc-node":
+        if result is None:
+            return dict(error="Bitcoin status helper timed out", error_kind="probe_timeout", rpc_available=False)
+        return _observe_core(lambda: parse_core_progress(result))
+    return node._parse_service_readiness(result, service) if result is not None else (None, "Probe timed out")
+
+
+def _independent_progress(layout, env, services, checkpoint=None, results=None, chain_view=None):
     """Keep the original readiness timestamps even when Core takes a long time to respond."""
     reports, completed = {}, {}
     for component, service, action in INDEX_PROBES:
-        result = node._read_service_readiness(layout, "run_testnet_runtime.sh", [action], service)
+        if results and service in results:
+            result = results[service]
+        else:
+            result = node._read_service_readiness(layout, "run_testnet_runtime.sh", [action], service)
         reports[service] = result
         completed[service] = node._indexed_service_component(
             component, services.get(service), *result, "waiting for native service startup")
         if checkpoint:
             checkpoint(list(completed.values()))
-    chain = node._chain_component(layout, env, services.get("usdb-chain"))
+    chain = node._chain_component(layout, env, services.get("usdb-chain"), chain_view=chain_view)
     if checkpoint:
         chain["runtime"] = node.node_observation.runtime(services.get("usdb-chain"))
         checkpoint([*completed.values(), chain])
     return reports, completed, chain
 
 
-def collect_native_progress(layout, *, controller_state: str | None = None) -> dict:
+def _observe_core(read):
+    try:
+        return read()
+    except subprocess.TimeoutExpired:
+        return dict(error="Bitcoin status helper timed out; check Docker and Core RPC latency",
+                    error_kind="probe_timeout", rpc_available=False)
+    except OSError as error:
+        return dict(error=str(error), error_kind="rpc_unavailable", rpc_available=False)
+    except CoreProbeError as error:
+        return dict(error=str(error), error_kind="probe_failed", rpc_available=False)
+    except ValueError as error:
+        return dict(error=str(error), error_kind="identity_or_configuration")
+
+
+def collect_native_progress(layout, *, controller_state: str | None = None, lifecycle=None, results=None) -> dict:
     """Expose import/replay plus independent Core foreground/background observations."""
     env = node.read_env(layout.node_env)
     services_available = True
     try:
-        services = node._collect_compose_services(layout, command_timeout_secs=8, include_started_at=True)
+        services = (lifecycle["checks"]["runtime"]["services"] if lifecycle else
+                    node._collect_compose_services(layout, command_timeout_secs=8, include_started_at=True))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         services = {}
         services_available = False
     btc_service = services.get("btc-node")
     checkpoint = CHECKPOINT.get()
-    # Monitor checkpoints must survive a slow Core read. Keep the standalone CLI Core-first.
-    independent = _independent_progress(layout, env, services, checkpoint) if checkpoint else None
+    # Checkpoints must survive a slow Core read.
+    chain_view = lifecycle["checks"].get("mining", {}).get("chain") if lifecycle else None
+    independent = (_independent_progress(layout, env, services, checkpoint, results, chain_view)
+                   if checkpoint or lifecycle or DEADLINE.get() is not None else None)
     not_started = services_available and (btc_service is None or (
         btc_service.get("state") == "created" and not node._container_start_failed(btc_service)))
-    try:
-        # Missing containers are a startup wait, not a malformed RPC response.
-        # A failed inventory is not evidence that the container is absent.
-        core = dict(bootstrap_ready=False, tip_ready=False) if not_started else core_progress(layout)
-    except subprocess.TimeoutExpired:
-        core = dict(error="Bitcoin status helper timed out; check Docker and Core RPC latency",
-                    error_kind="probe_timeout", rpc_available=False)
-    except OSError as error:
-        core = dict(error=str(error), error_kind="rpc_unavailable", rpc_available=False)
-    except CoreProbeError as error:
-        core = dict(error=str(error), error_kind="probe_failed", rpc_available=False)
-    except ValueError as error:
-        core = dict(error=str(error), error_kind="identity_or_configuration")
+    if not_started:
+        core = dict(bootstrap_ready=False, tip_ready=False)
+    elif results and "btc-node" in results:
+        core = results["btc-node"]
+    else:
+        core = _observe_core(lambda: core_progress(layout))
     unavailable = (core.get("error_kind") != "identity_or_configuration"
                    and (core.get("error_kind") in {"rpc_unavailable", "probe_failed"} or core.get("rpc_available") is False))
     observed_time = time.time()
@@ -686,7 +713,10 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
     if checkpoint:
         bitcoin["runtime"] = node.node_observation.runtime(btc_service)
         checkpoint(components)
-    resources, resource_waiting = node._resource_progress(layout, env, services, components)
+    if lifecycle:
+        resources, resource_waiting = {}, lifecycle["overall_state"] == "STARTING"
+    else:
+        resources, resource_waiting = node._resource_progress(layout, env, services, components)
     if waiting_details is not None and gate is None and chain["state"] in {"WAITING", "STARTING"}:
         # Managed restart annotations must not hide the upstream gate still pending.
         prefix = chain["detail"] + "; " if chain["state"] == "STARTING" else ""
@@ -698,8 +728,11 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
         overall = "BLOCKED"
     elif overall == "READY" and resource_waiting:
         overall = "STARTING"
-    mining, overall = node._mining_progress(layout, services, chain, components, overall,
-                                           native_sample=(core, readiness_reports["balance-history"]))
+    if lifecycle:
+        mining = lifecycle["checks"].get("mining")
+    else:
+        mining, overall = node._mining_progress(layout, services, chain, components, overall,
+                                               native_sample=(core, readiness_reports["balance-history"]))
     observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for item in components:
         service = services.get({"bitcoin": "btc-node", "balance_history": "balance-history", "usdb_indexer": "usdb-indexer", "usdb_chain": "usdb-chain"}.get(item["id"]), {})

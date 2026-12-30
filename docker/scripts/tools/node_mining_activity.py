@@ -117,7 +117,7 @@ class MiningActivityObserver:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Mining display probe budget exhausted")
-            return min(2, remaining)
+            return node.remaining(min(2, remaining))
 
         def rpc(method, params):
             return node._json_rpc_batch(url, ((method, params),), timeout_secs=timeout())[method]

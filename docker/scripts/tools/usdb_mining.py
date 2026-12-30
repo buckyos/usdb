@@ -140,7 +140,7 @@ def _read_chain_files(layout: node.ReleaseLayout, env, action: str) -> dict:
                layout.images["USDB_CHAIN_IMAGE"], "-", action, "/chain", node.DATASET_IDENTITY_FILE]
     try:
         result = subprocess.run(command, input=Path(chain_files.__file__).read_text(),
-                                capture_output=True, text=True, timeout=30, check=False)
+                                capture_output=True, text=True, timeout=node.remaining(30), check=False)
         if result.returncode:
             raise ValueError(result.stderr.strip() or "chain probe exited without a result")
         value = json.loads(result.stdout)
@@ -223,7 +223,7 @@ def inspect_chain(layout: node.ReleaseLayout, *, processes=True):
         return {"state": "absent", "environment": {}, "argv": []}
     if len(ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", ids[0]):
         raise ValueError("CHAIN_CONTAINER_CONFLICT: expected exactly one chain container")
-    result = subprocess.run(["docker", "inspect", ids[0]], check=True, capture_output=True, text=True, timeout=15)
+    result = subprocess.run(["docker", "inspect", ids[0]], check=True, capture_output=True, text=True, timeout=node.remaining(15))
     item, = json.loads(result.stdout)
     config = item["Config"]
     env = dict(v.split("=", 1) for v in config.get("Env", []) if "=" in v)
@@ -242,7 +242,7 @@ def inspect_chain(layout: node.ReleaseLayout, *, processes=True):
                   "if os.path.exists(f)]; "
                   "print(json.dumps([a for a in p if a and os.path.basename(a[0])=='geth']))")
         result = subprocess.run(["docker", "exec", ids[0], "python3", "-c", script],
-                                check=True, capture_output=True, text=True, timeout=15)
+                                check=True, capture_output=True, text=True, timeout=node.remaining(15))
         commands = json.loads(result.stdout)
         if len(commands) > 1:
             raise ValueError("CHAIN_PROCESS_CONFLICT: multiple geth processes")
@@ -447,8 +447,7 @@ def _observed_candidate(layout, env, address, native_sample):
     """Display only. Keep even a failed sample within this call, never across polls."""
     guard_check(layout, env)
     if native_sample is None:
-        # Lifecycle status has no progress report. One read is sufficient here;
-        # the longer retry budget belongs to explicit eligibility checks.
+        # Standalone observers have no lifecycle or progress sample.
         from assumeutxo_node import core_progress
         _require_native_tip(core_progress(layout))
         bh, error = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["data-status"], "balance-history")

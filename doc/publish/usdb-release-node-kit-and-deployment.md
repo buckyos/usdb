@@ -450,6 +450,17 @@ usdb-node status --json
 返回退出码 `0`，其他状态
 返回 `1`；调用方应读取 `overall_state`，不要从人类可读文本或底层连接错误推断安装阶段。
 
+`status --json` 和 `status --progress-json` 的只读探测默认共享单次命令内的 25 秒预算。
+`collection` 给出开始时间、耗时、预算和是否耗尽预算，`probes` 给出各次探测的耗时与结果。
+其中 `collection.outcome=completed` 表示本轮在预算内完成，仍需按各项 `outcome` 判断具体 RPC 是否成功。
+上层采集器可以通过子进程环境变量 `USDB_STATUS_BUDGET_MS` 缩短预算（1–25000 毫秒），
+并应自行限制进程组的总运行时间。此预算约束可中断的探测，无法保证磁盘或系统调用总能及时返回。
+
+原生节点的生命周期检查和矿工状态展示复用本次 Bitcoin 与余额历史结果。若没有可用的独立监控记录，
+采集器可设置 `USDB_STATUS_INLINE_PROGRESS=1`，在 `status --json` 的 `progress` 中获取同轮
+`usdb-console-monitor:v1` 投影。该字段可选，未配置、阻断等场景可能没有进度。
+同轮超时也会复用，下一轮重新采样。启动、角色变更和挖矿授权仍执行各自的实时校验。
+
 ### 4.1 受限恢复
 
 systemd controller 安装、snapshot 下载或服务启动前，可先预览允许的状态转换，再提交后台任务：

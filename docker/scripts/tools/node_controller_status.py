@@ -11,6 +11,8 @@ import shlex
 import shutil
 import subprocess
 
+from node_resource_metrics import remaining as probe_timeout
+
 
 PROBE_TIMEOUT_SECS = 5
 UNIT_MAX_BYTES = 64 * 1024
@@ -126,7 +128,7 @@ def _observe_unit(report, unit, label):
     try:
         result = subprocess.run(
             ["systemctl", "show", "--no-pager", "--property=" + ",".join(PROPERTIES), unit.name],
-            capture_output=True, text=True, check=False, timeout=PROBE_TIMEOUT_SECS,
+            capture_output=True, text=True, check=False, timeout=probe_timeout(PROBE_TIMEOUT_SECS),
         )
         if result.returncode != 0:
             raise ValueError("systemd query failed")

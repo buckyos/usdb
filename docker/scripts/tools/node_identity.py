@@ -12,6 +12,7 @@ import sys
 
 import node_identity_files as files
 import node_rebuild as core
+from node_resource_metrics import remaining
 
 
 class InspectionPending(ValueError):
@@ -61,14 +62,14 @@ def observe(layout, path):
                    '--entrypoint=python3', layout.images['USDB_CHAIN_IMAGE'], '-', 'status',
                    '/identity/' + str(path.relative_to(parent))]
         result = subprocess.run(command, input=Path(files.__file__).read_text(), capture_output=True,
-                                text=True, timeout=30, check=False)
+                                text=True, timeout=remaining(30), check=False)
         if result.returncode:
             # Only a positive daemon response naming this missing image permits
             # deferral. Socket permissions, timeouts and helper errors still fail.
             if result.returncode == 125:
                 image = layout.images['USDB_CHAIN_IMAGE']
                 cached = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True,
-                                        text=True, timeout=15, check=False)
+                                        text=True, timeout=remaining(15), check=False)
                 if cached.returncode and re.fullmatch(
                         r'(?:Error(?: response from daemon)?: )?No such image: ' + re.escape(image),
                         cached.stderr.strip()):

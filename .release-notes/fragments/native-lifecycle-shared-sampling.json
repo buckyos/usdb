@@ -1,0 +1,16 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "native-lifecycle-shared-sampling",
+  "type": "fixed",
+  "scopes": ["bitcoin", "node-runtime"],
+  "summary": "Avoid repeated Bitcoin and balance-history probes during native node status collection",
+  "details": [
+    "Share native readiness results within each status request, including timeouts. Mining authorization still requires independent live checks.",
+    "Bound read-only JSON probes by a shared deadline and report probe durations. Collectors can request inline progress without starting a second status command."
+  ],
+  "operator_actions": [
+    "Upgrade the node kit for bounded CLI observations. Update USDBNode separately to use inline progress and display sampling diagnostics."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": false},
+  "references": []
+}
