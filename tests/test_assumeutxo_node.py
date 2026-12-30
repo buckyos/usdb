@@ -299,6 +299,37 @@ class NativeBundleTests(unittest.TestCase):
                     self.assertNotIn("display_state", bitcoin)
                     self.assertEqual(report["overall_state"], "FAILED")
 
+    def test_monitor_distinguishes_rpc_and_helper_deadlines_without_reusing_readiness(self):
+        from control_plane_monitor import project
+        from common.bitcoin_readiness import failed_rpc
+        layout = native_kit(self.root)
+        self.configure(layout)
+        services = {"btc-node": dict(state="running", health="healthy")}
+        failure = dict(failed_rpc(), rpc_probe=dict(elapsed_ms=20012, budget_ms=20000))
+        with mock.patch.object(node, "_collect_compose_services", return_value=services), \
+             mock.patch.object(node, "run_helper", side_effect=[
+                 subprocess.CompletedProcess([], 1, json.dumps(failure)),
+                 subprocess.TimeoutExpired("SECRET", 22)]) as helper, \
+             mock.patch.object(node, "_read_service_readiness", return_value=(None, "RPC unavailable")), \
+             mock.patch.object(node, "_chain_component", return_value=node._component_progress("usdb_chain", "WAITING", "not started")), \
+             mock.patch.object(node, "_resource_progress", return_value=({}, False)), \
+             mock.patch.object(node, "controller_observed_state", return_value="active"):
+            for phase, detail in (("rpc_timeout", "RPC probe elapsed=20012ms"),
+                                  ("probe_timeout", "Bitcoin status helper timed out")):
+                report = node.collect_node_progress(layout)
+                self.assertEqual(helper.call_args.kwargs["command_timeout_secs"], 22)
+                self.assertIn(detail, node.render_node_progress(report, width=180))
+                self.assertNotIn("SECRET", json.dumps(report))
+                exported = project(report, 1000)
+                item = next(c for c in exported["components"] if c["id"] == "bitcoin")
+                self.assertEqual(item["progress_phase"], phase)
+                self.assertTrue(item["observation_unavailable"])
+                self.assertEqual(item["display_state"], "UNAVAILABLE")
+                self.assertIsNone(item.get("current"))
+                self.assertFalse(item["background_validation"]["available"])
+                self.assertFalse(exported["observations"]["services"]["bitcoin"]["rpc_available"])
+                self.assertNotEqual(exported["overall_state"], "READY")
+
     def test_core_warmup_shows_current_stage_elapsed_and_downstream_waits(self):
         import bitcoin_import_progress
         from control_plane_monitor import project

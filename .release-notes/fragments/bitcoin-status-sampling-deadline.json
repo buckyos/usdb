@@ -1,0 +1,16 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "bitcoin-status-sampling-deadline",
+  "type": "fixed",
+  "scopes": ["bitcoin", "node-runtime"],
+  "summary": "Reduce redundant Bitcoin RPC calls during slow AssumeUTXO status checks",
+  "details": [
+    "Share a 20-second RPC deadline across one read-only probe and allow at most one transient retry. Reuse the matching tip time and peer count within that probe while retaining the baseline and USDB origin checks.",
+    "Allow 22 seconds for the host helper within the default 25-second service collection. Report RPC and helper timeouts separately from startup and retain bounded method and duration evidence in resource history."
+  ],
+  "operator_actions": [
+    "Upgrade the node kit and matching Bitcoin Core image together. The private console in the matching services image displays the new timeout reasons."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": []
+}

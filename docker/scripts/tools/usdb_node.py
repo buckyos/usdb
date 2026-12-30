@@ -5425,9 +5425,11 @@ class NodeProgressMonitor:
             return
         self._stop.set()
         self._refresh.set()
-        self._thread.join(timeout=20)
+        # A native Bitcoin helper can now run for 22s before the remaining
+        # components are sampled. Allow one normal collection window to drain.
+        self._thread.join(timeout=25)
         if self._thread.is_alive():
-            self.output.write("[usdb-node] progress observer did not stop within 20 seconds\n")
+            self.output.write("[usdb-node] progress observer did not stop within 25 seconds\n")
         elif self._latest is not None:
             self._render(self._latest)
         self._display.close()

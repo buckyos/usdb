@@ -37,6 +37,20 @@ def main():
         expect(panel).to_contain_text('容器采样失败', timeout=15000)
         expect(panel).to_contain_text('24.0 GiB / 64.0 GiB')
         expect(page.get_by_role('status').first).to_contain_text('采集正常')
+        bitcoin = page.get_by_role('article', name='Bitcoin 最新区块同步')
+        for phase, message in (('rpc_timeout', 'Bitcoin RPC 采样超时'), ('probe_timeout', 'Bitcoin 探测程序超时')):
+            report['components'] = [dict(id='bitcoin', state='STARTING', display_state='UNAVAILABLE',
+                                         observation_unavailable=True, progress_phase=phase)]
+            snapshot.write_text(json.dumps(report))
+            page.get_by_role('button', name='刷新', exact=True).click()
+            expect(bitcoin).to_contain_text(message, timeout=15000)
+            expect(bitcoin).not_to_contain_text('启动中')
+            expect(bitcoin).not_to_contain_text('935,100')
+        report['components'] = default_report()['components']
+        snapshot.write_text(json.dumps(report))
+        page.get_by_role('button', name='刷新', exact=True).click()
+        expect(bitcoin).to_contain_text('935,100', timeout=15000)
+        expect(bitcoin).not_to_contain_text('超时')
         report['observed_at_ms'] = int(time.time() * 1000) - 130000
         snapshot.write_text(json.dumps(report))
         page.reload()

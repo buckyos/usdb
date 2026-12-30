@@ -15,6 +15,9 @@ import time
 from control_plane_resources import command, now_ms
 
 PROBES = ContextVar("monitor_resource_probes", default=None)
+# The helper runs in the Bitcoin image, which may be older than the host kit.
+BITCOIN_STATUS_METHODS = ("getblockchaininfo", "getnetworkinfo", "getchainstates",
+                          "getblockhash", "getblockheader", "getindexinfo")
 PROBE_ACTIONS = {("run_testnet_bitcoin.sh", "progress"): "bitcoin",
                  ("run_testnet_bitcoin.sh", "data-progress"): "bitcoin",
                  ("run_testnet_runtime.sh", "data-status"): "balance_history",
@@ -78,12 +81,12 @@ def trace_helper(function):
         if values is None or service is None:
             return function(layout, helper, arguments, **kwargs)
         started, at, outcome = time.monotonic(), now_ms(), "failed"
-        retry_counts = {}
+        diagnostics = {}
         try:
             result = function(layout, helper, arguments, **kwargs)
             outcome = helper_outcome(result, service)
             if service == "bitcoin":
-                retry_counts = bitcoin_probe_counts(result)
+                diagnostics = bitcoin_probe_diagnostics(result)
             return result
         except subprocess.TimeoutExpired:
             outcome = "timeout"
@@ -91,22 +94,36 @@ def trace_helper(function):
         finally:
             if len(values) < 32:
                 values.append(dict(service=service, operation=arguments[0], started_at_ms=at,
-                                   duration_ms=round((time.monotonic() - started) * 1000), outcome=outcome, **retry_counts))
+                                   duration_ms=round((time.monotonic() - started) * 1000), outcome=outcome, **diagnostics))
     return measured
 
 
-def bitcoin_probe_counts(result):
-    """Keep bounded attempt counts from new Core helpers; old helpers remain unknown."""
+def bitcoin_probe_diagnostics(result):
+    """Keep bounded RPC timings and known method names, never upstream text or arguments."""
     try:
         payload = json.loads(result.stdout or "")
         if not isinstance(payload, dict) or payload.get("schema_version") != "usdb-bitcoin-assumeutxo:v1":
             return {}
+        diagnostics = {}
+        failure = payload.get("rpc_failure")
+        if (payload.get("rpc_available") is False and isinstance(failure, dict)
+                and failure.get("method") in BITCOIN_STATUS_METHODS):
+            diagnostics["rpc_failed_method"] = failure["method"]
         probe = payload.get("rpc_probe")
         if not isinstance(probe, dict):
-            return {}
+            return diagnostics
         attempts, retries = probe.get("attempts"), probe.get("retries")
         if type(attempts) is int and type(retries) is int and 0 <= retries <= 1 and retries <= attempts <= 32:
-            return dict(rpc_attempts=attempts, rpc_retries=retries)
+            diagnostics.update(rpc_attempts=attempts, rpc_retries=retries)
+        for field in ("budget_ms", "elapsed_ms"):
+            value = probe.get(field)
+            if type(value) is int and 0 <= value <= 120000:
+                diagnostics["rpc_" + field] = value
+        method, duration = probe.get("slowest_method"), probe.get("slowest_ms")
+        if (method in BITCOIN_STATUS_METHODS and type(duration) is int
+                and 0 <= duration <= diagnostics.get("rpc_elapsed_ms", -1)):
+            diagnostics.update(rpc_slowest_method=method, rpc_slowest_ms=duration)
+        return diagnostics
     except (TypeError, ValueError):
         pass
     return {}

@@ -60,6 +60,8 @@ const terms: Record<string, [string, string]> = {
   'phases.pre_snapshot_ibd': ['Block sync before snapshot activation', '快照启用前的区块同步'],
   'phases.not_started': ['Not started', '尚未启动'],
   'phases.unavailable': ['Stage unavailable', '无法获取阶段'],
+  'phases.rpc_timeout': ['Bitcoin RPC timed out. Current height and readiness are unknown.', 'Bitcoin RPC 采样超时，暂时无法确认当前高度和就绪状态。'],
+  'phases.probe_timeout': ['Bitcoin status helper timed out. Check Docker and Core RPC latency.', 'Bitcoin 探测程序超时，请检查 Docker 和 Core RPC 响应时间。'],
   'phases.observation_unavailable': ['Observation unavailable', '无法获取观测'],
   'phases.indexing': ['Building and updating the index', '构建并更新索引'],
   'phases.synced': ['Synchronized', '已同步'],

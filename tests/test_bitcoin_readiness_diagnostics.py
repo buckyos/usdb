@@ -8,6 +8,7 @@ from pathlib import Path
 import ssl
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -77,63 +78,106 @@ class RpcDiagnosticsTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         counts = report.pop("rpc_probe")
         self.assertEqual(counts["retries"], 0)
-        self.assertEqual(counts["budget_ms"], 12000)
+        self.assertEqual(counts["budget_ms"], 20000)
         self.assertEqual(report, failed_rpc())
         self.assertNotIn("secret", output.getvalue())
 
 
 class StatusProbeTests(unittest.TestCase):
-    def test_slow_read_can_finish_without_a_retry(self):
-        rpc = ScheduledRpc([(7, {"blocks": 968710})])
+    def test_slow_tip_probe_uses_one_request_during_a_core_stall(self):
+        snapshot = BOOT.pinned_snapshot({})
+        env = dict(BTC_MIN_READY_HEIGHT="963800", BH_ASSUMEUTXO_ORIGIN_BLOCK_HASH="c" * 64)
+        for delay in (7, 13.23, 19.6):
+            active = dict(blocks=982243, bestblockhash="a" * 64, validated=False, snapshot_blockhash=snapshot.base_hash)
+            rpc = ScheduledRpc([
+                (delay, dict(chain="main", pruned=False, bestblockhash=active["bestblockhash"], time=int(time.time()))),
+                (0.02, dict(headers=active["blocks"], chainstates=[dict(blocks=620000), active])),
+                (0.02, dict(version=310100, connections=2)),
+                (0.02, snapshot.base_hash), (0.02, env["BH_ASSUMEUTXO_ORIGIN_BLOCK_HASH"]),
+            ])
+            with self.subTest(delay=delay), mock.patch.object(BOOT, "time", rpc):
+                probe = BOOT.StatusRpc(rpc)
+                report = BOOT.tip_status(probe, snapshot, env)
+                self.assertTrue(report["tip_ready"])
+                self.assertFalse(report["history_validated"])
+                self.assertEqual([m for m, _ in rpc.calls], ["getblockchaininfo", "getchainstates",
+                                                           "getnetworkinfo", "getblockhash", "getblockhash"])
+                self.assertEqual(probe.diagnostic(), dict(attempts=5, retries=0, budget_ms=20000,
+                    elapsed_ms=round((delay + 0.08) * 1000), slowest_method="getblockchaininfo",
+                    slowest_ms=round(delay * 1000)))
+
+    def test_tip_change_during_slow_read_is_not_a_ready_sample(self):
+        snapshot = BOOT.pinned_snapshot({})
+        active = dict(blocks=982244, bestblockhash="b" * 64, validated=True)
+        rpc = ScheduledRpc([(14, dict(chain="main", pruned=False, bestblockhash="a" * 64)),
+                            (1, dict(headers=982244, chainstates=[active])),
+                            (0, dict(version=310100, connections=2))])
         with mock.patch.object(BOOT, "time", rpc):
-            probe = BOOT.StatusRpc(rpc)
-            self.assertEqual(probe.call("getblockchaininfo"), {"blocks": 968710})
-            self.assertEqual(probe.diagnostic()["retries"], 0)
-            self.assertEqual(rpc.now, 7)
+            report = BOOT.tip_status(BOOT.StatusRpc(rpc), snapshot, {})
+        self.assertEqual(report["phase"], "chain_changed_during_probe")
+        self.assertFalse(report["bootstrap_ready"])
+        self.assertFalse(report["tip_ready"])
 
     def test_retry_recovers_but_later_methods_share_the_budget_and_retry_allowance(self):
-        rpc = ScheduledRpc([(20, None), (1, {"blocks": 968710}),
+        rpc = ScheduledRpc([(8, BOOT.RpcFailure("getblockchaininfo", kind="connection")), (1, {"blocks": 968710}),
                             (0.5, BOOT.RpcFailure("getchainstates", kind="connection"))])
         with mock.patch.object(BOOT, "time", rpc), redirect_stderr(io.StringIO()) as log:
             probe = BOOT.StatusRpc(rpc)
             self.assertEqual(probe.call("getblockchaininfo")["blocks"], 968710)
             with self.assertRaises(BOOT.RpcFailure):
                 probe.call("getchainstates")
-            self.assertEqual([timeout for _, timeout in rpc.calls], [8, 3.75, 2.75])
+            self.assertEqual([timeout for _, timeout in rpc.calls], [20, 11.75, 10.75])
             self.assertEqual(probe.diagnostic()["retries"], 1)
             self.assertEqual(probe.diagnostic()["attempts"], 3)
-            self.assertLess(rpc.now, 12)
+            self.assertLess(rpc.now, BOOT.STATUS_RPC_BUDGET_SECS)
             self.assertEqual(log.getvalue().count("retry=1/1"), 1)
 
     def test_persistent_stall_exhausts_one_budget_and_cannot_issue_more_requests(self):
-        rpc = ScheduledRpc([(30, None), (30, None)])
+        rpc = ScheduledRpc([(30, None)])
         with mock.patch.object(BOOT, "time", rpc), redirect_stderr(io.StringIO()):
             probe = BOOT.StatusRpc(rpc)
             with self.assertRaises(BOOT.RpcFailure) as error:
                 probe.call("getblockchaininfo")
             self.assertEqual(error.exception.kind, "timeout")
-            self.assertEqual(rpc.now, 12)
+            self.assertEqual(rpc.now, 20)
+            self.assertEqual(probe.diagnostic()["slowest_ms"], 20000)
+            self.assertEqual(probe.diagnostic()["retries"], 0)
             with self.assertRaises(BOOT.RpcFailure):
                 probe.call("getchainstates")
-            self.assertEqual(len(rpc.calls), 2)
+            self.assertEqual(len(rpc.calls), 1)
 
     def test_deadline_is_shared_even_when_earlier_requests_succeed(self):
-        rpc = ScheduledRpc([(7, {}), (4, {}), (3, {})])
+        rpc = ScheduledRpc([(15, {}), (4, {}), (3, {})])
         with mock.patch.object(BOOT, "time", rpc):
             probe = BOOT.StatusRpc(rpc)
             probe.call("getblockchaininfo")
             probe.call("getnetworkinfo")
-            with self.assertRaises(BOOT.RpcFailure):
+            with self.assertRaises(BOOT.RpcFailure) as failed:
                 probe.call("getchainstates")
-            self.assertEqual([timeout for _, timeout in rpc.calls], [8, 5, 1])
-            self.assertEqual(rpc.now, 12)
+            self.assertEqual(failed.exception.method, "getchainstates")
+            self.assertEqual(probe.diagnostic()["slowest_method"], "getblockchaininfo")
+            self.assertEqual([timeout for _, timeout in rpc.calls], [20, 5, 1])
+            self.assertEqual(rpc.now, 20)
             self.assertEqual(probe.diagnostic()["retries"], 0)
 
+    def test_reply_after_deadline_cannot_bypass_budget_even_if_socket_returns_success(self):
+        clock = ScheduledRpc([])
+        def late_read(*args, **kwargs):
+            clock.now += 20.1
+            return {"blocks": 982243}
+        with mock.patch.object(BOOT, "time", clock), mock.patch.object(clock, "call", side_effect=late_read) as call:
+            probe = BOOT.StatusRpc(clock)
+            with self.assertRaises(BOOT.RpcFailure) as failed:
+                probe.call("getblockchaininfo")
+            self.assertEqual(failed.exception.kind, "timeout")
+            self.assertEqual(probe.diagnostic()["slowest_ms"], 20100)
+            self.assertEqual(call.call_count, 1)
+
     def test_backoff_past_deadline_does_not_count_an_unattempted_retry(self):
-        rpc = ScheduledRpc([(8, None)])
+        rpc = ScheduledRpc([(8, BOOT.RpcFailure("getblockchaininfo", kind="timeout"))])
         with mock.patch.object(BOOT, "time", rpc), redirect_stderr(io.StringIO()):
             probe = BOOT.StatusRpc(rpc)
-            with mock.patch.object(rpc, "sleep", side_effect=lambda _: setattr(rpc, "now", 13)):
+            with mock.patch.object(rpc, "sleep", side_effect=lambda _: setattr(rpc, "now", 21)):
                 with self.assertRaises(BOOT.RpcFailure):
                     probe.call("getblockchaininfo")
             self.assertEqual(probe.diagnostic()["attempts"], 1)

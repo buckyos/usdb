@@ -29,7 +29,7 @@ usdb-node monitor resources --service balance-history --limit 12
 usdb-node monitor resources --since 2026-09-25T16:30:00Z --until 2026-09-25T17:00:00Z --service btc-node --json
 usdb-node monitor resources --since 2026-09-25T16:30:00Z --until 2026-09-25T17:00:00Z --service host --json
 usdb-node monitor resources --resolution transitions --since 2026-09-25T16:00:00Z --json
-usdb-node monitor events --service btc-node --since 2026-09-25T16:00:00Z --json
+usdb-node monitor events --service bitcoin --since 2026-09-25T16:00:00Z --json
 ```
 
 重点对照以下证据：
@@ -64,16 +64,31 @@ BH 在原生基线启动期间尚未开放 RPC，此时探针确实可能记录 
 新分类只影响升级后的采样，历史记录不会重写。旧版本的 `failed` 可能包含正常未就绪，
 不能直接把旧统计中的全部 `failed` 当成 RPC 故障次数。
 
-新版 Bitcoin 镜像的状态查询使用整轮 12 秒 RPC 预算，单次最多等待 8 秒，整轮最多额外重试一次。
-只重试超时、连接失败、预热等暂时错误；认证失败、无效响应和链身份错误不会重试。
-所有链状态、基线和前台就绪检查仍需通过，重试本身不会产生 READY。
-宿主机通常为 Bitcoin helper 留出 20 秒（含 Docker 启动开销），monitor 仍保留整轮 25 秒的默认上限；
-其他服务也很慢时整轮仍可能超时，降低自定义采样上限也可能提前结束查询。
+包含慢查询改进的 AssumeUTXO 镜像为一次状态探测分配 **20 秒共享 RPC 预算**。每次读取最多使用剩余时间。
+旧镜像会在第 8 秒中断请求，再用整轮 12 秒预算中的余量重试。Core 正忙时，第二个请求也可能等待同一批工作。
+现在只有遇到暂时性错误且剩余时间足够时，才允许整轮额外重试一次。认证、协议或链身份错误不会重试。
+默认宿主 helper 上限为 22 秒，含 Docker 和进程开销。monitor 的普通服务采集仍共用 25 秒，其他服务很慢或
+自定义上限较小时，整轮仍可能超时。Docker 健康检查也使用新版状态脚本，只检查基线可用性。
+
+前台探测先核对同一轮 `getblockchaininfo` 和 `getchainstates` 的链头哈希，再使用前者的区块时间。
+版本和连接数来自同一次 `getnetworkinfo`。配置 USDB 起点且关闭 txindex 时，正常完整探测从 7 次 RPC
+减少到 5 次。快照基线和 USDB 起点仍分别核对。链头变化或缺少就绪证据时不会放行启动或挖矿。
 
 支持此功能的镜像配合新版工具后，`observation.probes[]` 增加 `rpc_attempts` 和 `rpc_retries`：
 前者是该次探测的 RPC 调用尝试总数（包含失败的调用），后者是额外重试数（0 或 1）。一次正常探测包含多个查询，
 因此 `rpc_attempts` 大于 1 不代表发生重试。分钟汇总对这两个字段求和，仅统计新观测；旧记录缺失字段不补零。
 `outcome=ok` 且 `rpc_retries=1` 表示重试后成功；最终仍超时则保留 `timeout`，不会被隐藏。
+
+查看 `--resolution raw` 中 `service=bitcoin` 的探测记录。按 `started_at_ms` 去重后再计算超时率。
+
+| 字段 | 含义 |
+| --- | --- |
+| `rpc_budget_ms`、`rpc_elapsed_ms` | 镜像脚本的本轮预算和实测耗时。后者包含重试退避，可能略超预算。与包含进程开销的 `duration_ms` 分开看。 |
+| `rpc_slowest_method`、`rpc_slowest_ms` | 本轮最耗时的一次 RPC 及其耗时，成功和失败的尝试都参与比较。 |
+| `rpc_failed_method` | 导致本轮失败的 RPC 方法。前一个慢请求可能已经用去大部分时间，最终失败的方法未必最慢。 |
+
+只保留允许的只读方法名和数值。旧镜像、旧记录或 helper 本身超时可能缺少部分字段。更换节点工具包和配套
+Bitcoin 镜像后复测，按相同资源阶段、相近负载对比，不需要重置链或重建数据。
 
 后台历史验证和 UTXO 写盘期间，RPC 可能短暂等待。若 Attention 随后恢复，先结合这些计数、
 服务日志和当时的内存/IO 压力分析；不要仅因文件缓存填满容器额度就认定内存不足或清除同步数据。

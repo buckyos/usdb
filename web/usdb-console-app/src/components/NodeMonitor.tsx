@@ -93,12 +93,14 @@ export function NodeMonitor({ snapshot }: { snapshot?: MonitorSnapshot }) {
             const state = component.display_state ?? component.state
             const current = fresh && !component.observation_unavailable && !['STALE', 'UNAVAILABLE'].includes(state)
             const displayedState = !fresh ? 'STALE' : component.observation_unavailable && state !== 'STALE' ? 'UNAVAILABLE' : state
+            const timedOut = fresh && component.id === 'bitcoin' && displayedState === 'UNAVAILABLE'
+              && (component.progress_phase === 'rpc_timeout' || component.progress_phase === 'probe_timeout')
             const observation = report.observations?.services[component.id]
             const readiness = observation?.readiness
             const runtime = observation?.runtime
             return <article key={component.id} className="min-w-0 rounded border border-[color:var(--cp-border)] p-4" aria-label={title}>
             <div className="flex flex-wrap justify-between gap-2"><h3 className="font-medium">{title}</h3><strong title={displayedState} className="status-pill" data-tone={!current ? 'neutral' : ['FAILED', 'BLOCKED'].includes(state) ? 'danger' : state === 'READY' ? 'success' : 'neutral'}>{monitorValue('states', displayedState, t)}</strong></div>
-            {!current && <p className="mt-2 text-xs text-[color:var(--cp-muted)]">{t('monitor.historical')}</p>}
+            {!current && !timedOut && <p className="mt-2 text-xs text-[color:var(--cp-muted)]">{t('monitor.historical')}</p>}
             {readiness && <div className="mt-2 text-sm">
               <p>{zh ? '可查询 / 共识就绪' : 'Query / consensus ready'}: {show(readiness.query_ready)} / {show(readiness.consensus_ready)}</p>
               {!!readiness.blockers?.length && <p className="break-words">{zh ? '未就绪原因' : 'Readiness blockers'}: {readiness.blockers.join(', ')}</p>}
@@ -107,7 +109,7 @@ export function NodeMonitor({ snapshot }: { snapshot?: MonitorSnapshot }) {
             {runtime?.details_available && <p className="mt-2 text-sm">
               {zh ? '容器累计重启' : 'Container restarts'}: {show(runtime.restart_count)} · OOM: {show(runtime.oom_killed)}
             </p>}
-            {component.progress_phase && <p className="mt-2 text-sm">{t(current ? 'monitor.phase' : 'monitor.lastPhase')}{zh ? '：' : ': '}{monitorValue('phases', component.progress_phase, t)}</p>}
+            {component.progress_phase && <p className="mt-2 text-sm">{!timedOut && <>{t(current ? 'monitor.phase' : 'monitor.lastPhase')}{zh ? '：' : ': '}</>}{monitorValue('phases', component.progress_phase, t)}</p>}
             {component.current != null && <p className="mt-2 break-words">{progressCounter(component.current, component.total, component.unit, locale, t)}</p>}
             {component.progress_percent != null && <progress className="monitor-progress mt-2 w-full" data-current={current} aria-label={`${title} ${t('monitor.progress')}`} value={component.progress_percent} max={100} />}
             {component.state === 'SKIPPED' && <p className="mt-2 text-sm">{t('monitor.skipped')}</p>}

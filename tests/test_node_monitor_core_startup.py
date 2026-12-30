@@ -30,6 +30,32 @@ class CoreStartupMonitorTests(unittest.TestCase):
             f.tick(240)
             self.assertNotIn("SERVICE_UNAVAILABLE", self.codes(f))
 
+    def test_timeout_records_unavailable_and_does_not_restart_warmup_or_hide_health_alerts(self):
+        for reason in ("rpc_timeout", "probe_timeout"):
+            with self.subTest(reason=reason), MonitorFixture() as f:
+                f.tick(0)
+                for elapsed in (1, 3):
+                    at = BASE + elapsed * 1000
+                    value = report(at)
+                    core = value["observations"]["services"]["bitcoin"]
+                    core.update(probe_status="unavailable", rpc_available=False)
+                    core.pop("readiness")
+                    component = next(c for c in value["components"] if c["id"] == "bitcoin")
+                    component.update(state="STARTING", display_state="UNAVAILABLE",
+                                     observation_unavailable=True, progress_phase=reason)
+                    rules.evaluate(f.store, project(value, at), at, f.settings)
+                    self.assertEqual(f.store.baseline("bitcoin:phase"), "UNAVAILABLE")
+                    if elapsed == 1:
+                        self.assertFalse(self.codes(f))
+                self.assertEqual(self.codes(f), ["SERVICE_UNAVAILABLE"])
+                self.assertEqual(f.store.alerts()[0]["evidence"]["reason"], reason)
+                self.assertIn({"from": "READY", "to": "UNAVAILABLE", "reason": reason},
+                              [e["evidence"] for e in f.store.events(limit=100)])
+                for elapsed in (4, 6):
+                    f.tick(elapsed)
+                self.assertFalse(self.codes(f))
+                self.assertEqual(f.store.baseline("bitcoin:phase"), "READY")
+
     def test_repeated_warmup_stalls_and_monitor_restart_does_not_reset_age(self):
         with MonitorFixture() as f:
             self.tick(f, 0)

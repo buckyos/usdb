@@ -18,6 +18,16 @@ from common.node_progress import native_bootstrap_progress, progress_fixture, re
 
 
 class ProgressDisplayTests(unittest.TestCase):
+    def test_startup_display_waits_for_a_normal_probe_before_warning(self):
+        output = io.StringIO()
+        with mock.patch.object(NODE, "_terminal_refresh_supported", return_value=True), \
+                mock.patch.object(NODE.threading, "Thread") as worker:
+            worker.return_value.is_alive.return_value = False
+            with NODE.NodeProgressMonitor(mock.Mock(), enabled=True, output=output):
+                pass
+        worker.return_value.join.assert_called_once_with(timeout=25)
+        self.assertNotIn("did not stop", output.getvalue())
+
     def test_invalid_resource_memory_is_reported_without_crashing_progress(self):
         for recorded_memory in (None, "not-a-number"):
             with self.subTest(recorded_memory=recorded_memory), progress_fixture({}) as layout:

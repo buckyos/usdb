@@ -269,6 +269,8 @@ class BitcoinBootstrapTests(unittest.TestCase):
         self.assertFalse(report["history_validated"])
         self.assertEqual(report["background_height"], 12)
         self.assertEqual(core.calls["getindexinfo"], 0)
+        self.assertEqual(core.calls, {"getblockchaininfo": 1, "getnetworkinfo": 1,
+                                      "getchainstates": 1, "getblockhash": 2})
         for field, value in (("connections", 0), ("tip_time", 0), ("headers", core.height + 1), ("height", core.origin_height - 1)):
             previous = getattr(core, field)
             setattr(core, field, value)
@@ -278,6 +280,17 @@ class BitcoinBootstrapTests(unittest.TestCase):
         core.origin_hash = "d" * 64
         with self.assertRaisesRegex(ValueError, "origin hash mismatch"):
             BOOT.tip_status(rpc, self.snapshot, env)
+
+    def test_invalid_tip_time_and_peer_count_cannot_satisfy_foreground_checks(self):
+        core, rpc = self.core()
+        core.active = True
+        core.height = core.headers = core.origin_height
+        for field, value, method in (("tip_time", None, "getblockchaininfo"),
+                                     ("connections", True, "getnetworkinfo")):
+            with self.subTest(field=field), mock.patch.object(core, field, value), \
+                    self.assertRaises(BOOT.RpcFailure) as failed:
+                BOOT.tip_status(BOOT.StatusRpc(rpc), self.snapshot, {})
+            self.assertEqual((failed.exception.method, failed.exception.kind), (method, "invalid_response"))
 
     def test_node_preparation_still_verifies_file_when_core_is_already_validated(self):
         core, rpc = self.core()

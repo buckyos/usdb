@@ -44,9 +44,9 @@ DOWNLOAD_TIMEOUT_SECS = 60
 DOWNLOAD_NO_PROGRESS_SECS = 6 * 60 * 60
 DOWNLOAD_RETRY_INITIAL_SECS = 15
 DOWNLOAD_RETRY_MAX_SECS = 5 * 60
-# Leave time for Docker and the remaining services within the monitor's 25s sample.
-STATUS_RPC_BUDGET_SECS = 12
-STATUS_RPC_TIMEOUT_SECS = 8
+# A second request can queue behind the same busy Core thread. Let one read
+# use the remaining budget, leaving 2s for Docker and 3s for other probes.
+STATUS_RPC_BUDGET_SECS = 20
 
 
 @dataclass(frozen=True)
@@ -436,33 +436,48 @@ class Rpc:
 
 class StatusRpc:
     """One bounded read-only observation; at most one transient retry across all methods."""
-    METHODS = {"getblockchaininfo", "getnetworkinfo", "getchainstates", "getblockhash", "getblockheader", "getindexinfo"}
+    METHODS = {"getblockchaininfo", "getnetworkinfo", "getchainstates", "getblockhash", "getindexinfo"}
 
     def __init__(self, rpc: Rpc):
         self.rpc = rpc
         self.started = time.monotonic()
         self.deadline = self.started + STATUS_RPC_BUDGET_SECS
         self.attempts = self.retries = 0
+        self.slowest_method = None
+        self.slowest_secs = 0.0
 
     def diagnostic(self) -> dict:
-        """Only numeric evidence; never include RPC parameters, credentials or responses."""
-        return dict(attempts=self.attempts, retries=self.retries,
-                    elapsed_ms=round((time.monotonic() - self.started) * 1000),
-                    budget_ms=STATUS_RPC_BUDGET_SECS * 1000)
+        """Record only counters, durations and the allowlisted slowest method."""
+        result = dict(attempts=self.attempts, retries=self.retries,
+                      elapsed_ms=round((time.monotonic() - self.started) * 1000),
+                      budget_ms=STATUS_RPC_BUDGET_SECS * 1000)
+        if self.slowest_method:
+            result.update(slowest_method=self.slowest_method, slowest_ms=round(self.slowest_secs * 1000))
+        return result
+
+    def _attempt(self, method, params, started, remaining):
+        """Time one attempt including failed reads, but exclude retry backoff."""
+        try:
+            return self.rpc.call(method, params, timeout=remaining)
+        finally:
+            elapsed = time.monotonic() - started
+            if self.slowest_method is None or elapsed > self.slowest_secs:
+                self.slowest_method, self.slowest_secs = method, elapsed
 
     def call(self, method: str, params: list | None = None):
         if method not in self.METHODS:
             raise ValueError("Status probe only permits read-only chain observation methods")
         retry_pending = False
         while True:
-            remaining = self.deadline - time.monotonic()
+            started = time.monotonic()
+            remaining = self.deadline - started
             if remaining <= 0:
                 raise RpcFailure(method, kind="timeout")
             self.attempts += 1
             if retry_pending:
                 self.retries += 1
             try:
-                result = self.rpc.call(method, params, timeout=min(STATUS_RPC_TIMEOUT_SECS, remaining))
+                result = self._attempt(method, params, started, remaining)
                 if time.monotonic() >= self.deadline:
                     raise RpcFailure(method, kind="timeout")
                 return result
@@ -479,10 +494,12 @@ class StatusRpc:
 def core_status(rpc: Rpc | StatusRpc, snapshot: Snapshot) -> dict:
     """Inspect the active chain, independently reporting snapshot activation and full validation."""
     info = rpc.call("getblockchaininfo")
-    network = rpc.call("getnetworkinfo")
-    states = rpc.call("getchainstates")
     if info["chain"] != snapshot.chain or info["pruned"] is not False:
         raise ValueError("Core bootstrap requires the pinned network and prune=0")
+    if not isinstance(info.get("bestblockhash"), str) or not re.fullmatch(r"[0-9a-f]{64}", info["bestblockhash"]):
+        raise ValueError("Core best block hash is invalid")
+    states = rpc.call("getchainstates")
+    network = rpc.call("getnetworkinfo")
     if type(network.get("version")) is not int or network["version"] < 310100:
         raise ValueError("Core bootstrap requires Bitcoin Core 31.1 or newer")
     chains = states["chainstates"]
@@ -506,6 +523,12 @@ def core_status(rpc: Rpc | StatusRpc, snapshot: Snapshot) -> dict:
     if info["bestblockhash"] != active["bestblockhash"]:
         report["phase"] = "chain_changed_during_probe"
         return report
+    # Only reuse the time for this exact tip, and the peer count from this
+    # observation. Nothing from an earlier probe may satisfy a readiness gate.
+    if type(info.get("time")) is int:
+        report["tip_time"] = info["time"]
+    if type(network.get("connections")) is int:
+        report["connections"] = network["connections"]
     if active["blocks"] >= snapshot.base_height:
         if rpc.call("getblockhash", [snapshot.base_height]) != snapshot.base_hash:
             raise ValueError("Core canonical baseline hash mismatch")
@@ -530,13 +553,15 @@ def tip_status(rpc: Rpc | StatusRpc, snapshot: Snapshot, env: dict) -> dict:
     origin_hash = env.get("BH_ASSUMEUTXO_ORIGIN_BLOCK_HASH", "")
     if origin_hash and rpc.call("getblockhash", [minimum]) != origin_hash:
         raise ValueError("Core canonical USDB origin hash mismatch")
-    header = rpc.call("getblockheader", [report["chainstates"][-1]["bestblockhash"]])
-    network = rpc.call("getnetworkinfo")
-    age = int(time.time()) - header["time"]
+    if type(report.get("tip_time")) is not int:
+        raise RpcFailure("getblockchaininfo", kind="invalid_response")
+    if type(report.get("connections")) is not int or report["connections"] < 0:
+        raise RpcFailure("getnetworkinfo", kind="invalid_response")
+    age = int(time.time()) - report["tip_time"]
     max_age = unsigned(env, "BTC_MAX_TIP_AGE_SECS", 7200, minimum=1)
     min_peers = unsigned(env, "BTC_MIN_CONNECTIONS", 1)
-    report.update(tip_age_seconds=age, connections=network["connections"],
-                  tip_ready=report["active_height"] >= report["headers"] and -7200 <= age <= max_age and network["connections"] >= min_peers)
+    report.update(tip_age_seconds=age,
+                  tip_ready=report["active_height"] >= report["headers"] and -7200 <= age <= max_age and report["connections"] >= min_peers)
     report["indexes_ready"] = True
     if env.get("BTC_TXINDEX") == "1":
         try:

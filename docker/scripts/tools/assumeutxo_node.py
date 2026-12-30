@@ -67,9 +67,9 @@ def _preparation_failure(loader):
     return f"Snapshot preparation container stopped: state={loader.get('state', 'unknown')}, exit={code}"
 
 
-def core_progress(layout, *, command_timeout_secs: float = 20) -> dict:
+def core_progress(layout, *, command_timeout_secs: float = 22) -> dict:
     """An unsuccessful probe is pending; a reported identity error is a hard failure."""
-    # The native helper shares a 12s RPC budget; include Docker/process overhead
+    # The native helper shares a 20s RPC budget; include Docker/process overhead
     # without consuming the monitor's entire default 25s collection window.
     result = node.run_helper(layout, "run_testnet_bitcoin.sh", ["progress"], check=False,
                              capture_output=True, command_timeout_secs=command_timeout_secs)
@@ -479,7 +479,10 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
         # Missing containers are a startup wait, not a malformed RPC response.
         # A failed inventory is not evidence that the container is absent.
         core = dict(bootstrap_ready=False, tip_ready=False) if not_started else core_progress(layout)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        core = dict(error="Bitcoin status helper timed out; check Docker and Core RPC latency",
+                    error_kind="probe_timeout", rpc_available=False)
+    except OSError as error:
         core = dict(error=str(error), error_kind="rpc_unavailable", rpc_available=False)
     except CoreProbeError as error:
         core = dict(error=str(error), error_kind="probe_failed", rpc_available=False)
@@ -590,6 +593,15 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
                        stage_elapsed_secs=max(0, int(observed_time - startup["stage_started_at_ms"] / 1000)))
     elif unavailable:
         bitcoin.update(observation_unavailable=True, display_state="UNAVAILABLE")
+        failure = core.get("rpc_failure")
+        if core.get("error_kind") == "probe_timeout":
+            bitcoin["progress_phase"] = "probe_timeout"
+        elif (core.get("error_kind") == "rpc_unavailable" and isinstance(failure, dict)
+              and failure.get("kind") == "timeout"):
+            bitcoin["progress_phase"] = "rpc_timeout"
+            probe = core.get("rpc_probe")
+            if isinstance(probe, dict) and type(probe.get("elapsed_ms")) is int and probe["elapsed_ms"] >= 0:
+                bitcoin["detail"] += f"; RPC probe elapsed={probe['elapsed_ms']}ms"
     if pre_snapshot:
         bitcoin["label"] = "Bitcoin (IBD)"
     chains = core.get("chainstates", [])
@@ -601,7 +613,7 @@ def collect_native_progress(layout, *, controller_state: str | None = None) -> d
         available=not not_started and not core.get("error") and core.get("rpc_available") is not False,
         waiting_for_start=not_started, waiting_for_initialization=bool(startup))
     if node._container_start_failed(btc_service) or (btc_service or {}).get("state") in {"dead", "exited", "restarting", "paused"}:
-        bitcoin.update(state="FAILED", detail="Core is not running; inspect its persistent log")
+        bitcoin.update(state="FAILED", progress_phase="unavailable", detail="Core is not running; inspect its persistent log")
         bitcoin.pop("display_state", None)
         bitcoin.pop("observation_unavailable", None)
     components.append(bitcoin)

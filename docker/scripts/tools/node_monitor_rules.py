@@ -101,14 +101,27 @@ def evaluate(store, report, at, config):
                      and fresh(readiness.get("observed_at"), at, gap_ms))
             component = components.get(service, {})
             phase = component.get("state")
+            # The progress schema retains STARTING for older consumers, but a
+            # missing observation is not evidence that Core restarted.
+            probe_reason = None
+            if (service == "bitcoin" and phase == "STARTING" and component.get("observation_unavailable") is True
+                    and component.get("display_state") == "UNAVAILABLE" and item.get("rpc_available") is False):
+                phase = "UNAVAILABLE"
+                if component.get("progress_phase") in ("rpc_timeout", "probe_timeout"):
+                    probe_reason = component["progress_phase"]
             if available and phase in {"READY", "SYNCING", "IMPORTING", "VERIFYING", "WAITING", "SKIPPED", "FAILED", "BLOCKED", "UNAVAILABLE", "STARTING"}:
                 previous_phase = store.baseline(service + ":phase")
                 if previous_phase != phase:
+                    transition = {"from": previous_phase, "to": phase}
+                    if probe_reason:
+                        transition["reason"] = probe_reason
                     store.event(at, service, "SERVICE_STATE_CHANGED", "warning" if phase in {"FAILED", "BLOCKED"} else "info",
-                                evidence={"from": previous_phase, "to": phase})
+                                evidence=transition)
                     store.set_baseline(service + ":phase", phase)
             evidence = {"state": runtime.get("state"), "health": runtime.get("health"),
                         "exit_code": runtime.get("exit_code"), "probe_status": item.get("probe_status")}
+            if probe_reason:
+                evidence["reason"] = probe_reason
             if available and phase == "READY":
                 store.put("ever_running:" + service, True)
             runtime_identity = dict(container_id=runtime.get("container_id"), started_at=runtime.get("started_at"))

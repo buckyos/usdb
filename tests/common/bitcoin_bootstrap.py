@@ -71,7 +71,8 @@ class BootstrapCore:
                 if method == "getnetworkinfo":
                     result = dict(version=core.version, connections=core.connections)
                 elif method == "getblockchaininfo":
-                    result = dict(chain=core.chain, pruned=core.pruned, bestblockhash=active["bestblockhash"])
+                    result = dict(chain=core.chain, pruned=core.pruned, bestblockhash=active["bestblockhash"],
+                                  time=core.tip_time)
                 elif method == "getchainstates":
                     result = dict(headers=core.headers,
                                   chainstates=[dict(blocks=12, bestblockhash="b" * 64, validated=True), active]

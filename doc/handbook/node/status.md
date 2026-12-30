@@ -345,6 +345,13 @@ r28 及更早的工具可能只显示 `phase=bootstrap-controller`、快照 `wai
 
 工具确认 Core 容器尚未创建或尚未启动时，Bitcoin 显示 `WAITING`，后台历史行显示 `WAITING for Core startup`。如果 Docker 容器查询失败，或运行中的 Core 探测失败，仍展示观测异常；如果容器启动失败，则显示 `FAILED`，不能作为正常等待忽略。
 
+在 `status --progress-json` 中，Bitcoin 组件保留兼容字段 `state=STARTING`。遇到 `observation_unavailable=true` 时，
+应结合 `display_state` 和 `progress_phase` 判断本轮情况。新版 monitor 将这类状态变化记录为 `UNAVAILABLE`。
+
+- `rpc_timeout` 表示 Core RPC 采样超时。查看 `native_bootstrap.core.rpc_failure.method` 和 [资源历史中的探测耗时](resource-history.md#回看一次-rpc-超时)。
+- `probe_timeout` 表示外层探测程序超时。先检查 Docker 响应和容器负载，无法据此定位具体 RPC。
+- `initializing` 需要 Core 明确返回预热信号 `-28` 并匹配当前运行实例。一次超时不能证明进程重启。
+
 `STALE` 和 `UNAVAILABLE` 都不代表当前服务已就绪，面板中的旧数据也不会用于放行启动或挖矿。快照 100% 表示准备任务完成，前台高度 100% 表示曾追到当时目标，都不表示后台历史验证已经结束。
 
 如果同时看到 `controller=failed`，还需要按下方[后台任务状态](#后台任务状态)检查 controller 日志；改善观测展示不会消除实际任务失败。

@@ -146,7 +146,29 @@ class MetricTests(unittest.TestCase):
         for probe in (None, {}, {"attempts": True, "retries": 0}, {"attempts": 1, "retries": 2},
                       {"attempts": 33, "retries": 1}, {"attempts": 1, "retries": -1}):
             result = subprocess.CompletedProcess([], 0, json.dumps(dict(schema_version="usdb-bitcoin-assumeutxo:v1", rpc_probe=probe)))
-            self.assertEqual(metrics.bitcoin_probe_counts(result), {})
+            self.assertEqual(metrics.bitcoin_probe_diagnostics(result), {})
+
+    def test_bitcoin_probe_diagnostics_keep_only_bounded_non_sensitive_evidence(self):
+        def observe(probe, method):
+            body = dict(schema_version="usdb-bitcoin-assumeutxo:v1", rpc_available=False,
+                        error_kind="rpc_unavailable", rpc_failure=dict(method=method, kind="timeout", message="SECRET"),
+                        rpc_probe=probe)
+            helper = metrics.trace_helper(mock.Mock(return_value=subprocess.CompletedProcess([], 1, json.dumps(body))))
+            with metrics.capture_probes() as values:
+                helper(None, "run_testnet_bitcoin.sh", ["progress"])
+            self.assertNotIn("SECRET", json.dumps(values))
+            self.assertEqual(values[0]["outcome"], "timeout")
+            return {k: v for k, v in values[0].items() if k.startswith("rpc_")}
+
+        timing = dict(elapsed_ms=20021, budget_ms=20000, slowest_ms=19950,
+                      slowest_method="getblockchaininfo", params="SECRET")
+        self.assertEqual(observe(timing, "getblockhash"), dict(rpc_elapsed_ms=20021, rpc_budget_ms=20000,
+            rpc_slowest_method="getblockchaininfo", rpc_slowest_ms=19950, rpc_failed_method="getblockhash"))
+        self.assertEqual(observe(None, "getblockheader"), {"rpc_failed_method": "getblockheader"})
+        self.assertEqual(observe(dict(elapsed_ms=True, budget_ms=120001, slowest_ms=-1,
+                                      slowest_method="SECRET"), ["SECRET"]), {})
+        self.assertEqual(observe(dict(elapsed_ms=10, slowest_ms=11, slowest_method="getchainstates"),
+                                 "SECRET"), {"rpc_elapsed_ms": 10})
 
 
 class HistoryTests(unittest.TestCase):
@@ -245,7 +267,7 @@ class HistoryTests(unittest.TestCase):
                 db.append(evidence())
             with self.assertRaisesRegex(ValueError, "different network"):
                 history.History(path, {})
-            with sqlite3.connect(path) as db:
+            with contextlib.closing(sqlite3.connect(path)) as db:
                 db.execute("PRAGMA user_version=99")
             with self.assertRaisesRegex(ValueError, "Unsupported resource history"):
                 history.History(path, node_monitor.scope(f.layout), writable=True)

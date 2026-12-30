@@ -578,13 +578,11 @@ class CompletionWindowTests(unittest.TestCase):
 
 class RuntimeProbeAndRunnerTests(unittest.TestCase):
     def test_index_observation_failure_does_not_revoke_foreground_readiness(self):
-        core = dict(bootstrap_ready=True, active_height=100, headers=100,
+        core = dict(bootstrap_ready=True, active_height=100, headers=100, tip_time=1000, connections=3,
                     history_validated=True, chainstates=[dict(bestblockhash="a" * 64)])
         snapshot = mock.Mock(base_height=100)
         rpc = mock.Mock()
         def call(method, *_args):
-            if method == "getblockheader": return {"time": 1000}
-            if method == "getnetworkinfo": return {"connections": 3}
             if method == "getindexinfo": raise bitcoin_assumeutxo.RpcFailure(method, kind="timeout")
             self.fail("unexpected RPC: " + method)
         rpc.call.side_effect = call
