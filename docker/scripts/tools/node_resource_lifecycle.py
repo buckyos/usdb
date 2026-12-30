@@ -8,12 +8,12 @@ import sys
 import time
 import uuid
 
-from resource_policy import (MIN_HOST_MEMORY_BYTES, MIN_RUNTIME_MEMORY_BYTES, POLICY_VERSION_KEY,
-                             SERVICE_MEMORY_KEYS, ResourceCapacityError, build_resource_plan,
+from resource_policy import (ACTIVE_CONTAINER_STATES as ACTIVE, INACTIVE_CONTAINER_STATES,
+                             MIN_HOST_MEMORY_BYTES, MIN_RUNTIME_MEMORY_BYTES, POLICY_VERSION_KEY,
+                             SERVICE_MEMORY_KEYS, ResourceCapacityError, build_resource_plan, check_concurrent_services,
                              chain_resources_ready, resource_mode,
                              runtime_policy, same_host_memory_capacity, validate_resource_environment)
 
-ACTIVE = {"running", "restarting", "paused"}
 # Ord is independent of foreground consumers and may take a long time to flush.
 # Keep the core pipeline available until it has released its old allocation.
 ORDER = ("ord-server", "usdb-chain", "usdb-indexer", "balance-history", "usdb-control-plane")
@@ -108,7 +108,7 @@ def assess_recovery(env, memory, state, observed):
         for name, item in observed.items():
             if (name not in SERVICE_MEMORY_KEYS or not isinstance(item, dict)
                     or not isinstance(item.get("state"), str)
-                    or item["state"] not in ACTIVE | {"exited", "dead", "created"}):
+                    or item["state"] not in ACTIVE | INACTIVE_CONTAINER_STATES):
                 observed = None
                 break
             if item["state"] in ACTIVE:
@@ -213,7 +213,7 @@ def _prepare_for_up_locked(layout, node):
             validate_resource_environment(env, memory)
             return False  # Resume the journal's original plan before considering migration.
         raise ValueError("finish the pending resource transition before changing the host memory budget")
-    if any(item["state"] not in {"exited", "dead", "created"} for item in observed.values()):
+    if any(item["state"] not in INACTIVE_CONTAINER_STATES for item in observed.values()):
         validate_resource_environment(env, memory)
         if migrate_compact and same_capacity:
             apply_plan(layout, node, "catchup", runtime_budget="core-catchup", output_to_stderr=True)
@@ -273,6 +273,10 @@ def apply_plan(layout, node, target, *, runtime_budget=None, output_to_stderr=Fa
     if resuming and (state["phase"] != target or state.get("plan_id") != plan_id):
         raise ValueError("resource policy or release changed during a pending transition")
     affected = affected_services(observed, desired, node)
+    # Check the intended handoff before writing a journal or stopping consumers.
+    # The helper inspects again after shutdown, before submitting the new start.
+    survivors = {name: item for name, item in observed.items() if name not in affected}
+    check_concurrent_services(plan, survivors, ("btc-node",))
     if not resuming:
         state = dict(schema_version="usdb-resource-state:v1", bundle_id=layout.bundle_id,
                      phase=target, plan_id=plan_id, pending=True,

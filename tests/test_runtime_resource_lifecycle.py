@@ -522,6 +522,16 @@ class RuntimeHandoffTests(unittest.TestCase):
             self.assertEqual(node.read_env(f.layout.node_env)["USDB_RESOURCE_PHASE"], "steady")
             self.assertFalse(node._read_resource_state(f.layout)["pending"])
 
+    def test_unknown_container_blocks_handoff_before_journal_or_stop(self):
+        f = RuntimeResources(self.root, memory=64 * policy.GIB)
+        f.containers["usdb-indexer"]["state"] = "removing"
+        saved = f.layout.node_env.read_bytes()
+        with f.patches(), self.assertRaisesRegex(ValueError, "unknown container state"):
+            lifecycle.apply_plan(f.layout, node, "steady")
+        self.assertFalse(f.events)
+        self.assertFalse(node._read_resource_state(f.layout))
+        self.assertEqual(f.layout.node_env.read_bytes(), saved)
+
     def test_interrupted_stop_and_start_resume_from_actual_containers(self):
         for failure in ("quiesce-services", "start"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:

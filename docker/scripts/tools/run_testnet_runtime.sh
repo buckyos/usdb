@@ -209,6 +209,7 @@ case "${action}" in
   up-ord)
     require_node_env
     if [[ "$(node_env_value USDB_MINTING_ENABLED)" == "1" ]]; then
+      python3 "${script_dir}/node_resource_guard.py" "${node_env}" ord-server
       compose up -d --no-deps ord-server
       restore_runtime_restart_policy ord-server
     fi
@@ -216,6 +217,7 @@ case "${action}" in
   up-console)
     require_node_env
     USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" "${bitcoin_runner}" ensure-network
+    python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-control-plane
     compose up -d --no-deps usdb-control-plane
     restore_runtime_restart_policy usdb-control-plane
     ;;
@@ -231,6 +233,7 @@ case "${action}" in
       "${bitcoin_runner}" bootstrap-progress >/dev/null
     USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
       "${bitcoin_runner}" bootstrap-prepared
+    python3 "${script_dir}/node_resource_guard.py" "${node_env}" balance-history usdb-indexer
     compose up -d --no-deps balance-history usdb-indexer
     restore_runtime_restart_policy balance-history usdb-indexer
     ;;
@@ -287,6 +290,7 @@ case "${action}" in
     USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
       BTC_READY_WAIT_TIMEOUT_SECS=0 "${bitcoin_runner}" wait-data "$@"
     if [[ "${action}" == "managed-start-snapshot" ]]; then
+      python3 "${script_dir}/node_resource_guard.py" "${node_env}" snapshot-loader
       compose up -d --no-deps snapshot-loader
     else
       loader_id="$(compose ps --all --quiet snapshot-loader)"
@@ -294,6 +298,7 @@ case "${action}" in
         echo "Snapshot loader must finish successfully before balance-history starts" >&2
         exit 1
       fi
+      python3 "${script_dir}/node_resource_guard.py" "${node_env}" balance-history script-registry-installer
       compose up -d --no-deps balance-history script-registry-installer
       restore_runtime_restart_policy balance-history
     fi
@@ -361,6 +366,7 @@ case "${action}" in
       "$(host_rpc_url BH_BIND_PORT 28010)" \
       "balance-history" \
       --minimum-stable-height "${origin_height}"
+    python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-indexer
     compose up -d --no-deps usdb-indexer
     restore_runtime_restart_policy usdb-indexer
     ;;
@@ -376,7 +382,17 @@ case "${action}" in
     }
     validate_bundle --node-env "${node_env}" --require-runtime --require-bitcoin-runtime
     compose config --quiet
-    compose up -d --force-recreate script-registry-installer
+    if [[ "$(node_env_value USDB_RESOURCE_MODE)" == "auto" ]]; then
+      loader_id="$(compose ps --all --quiet snapshot-loader)"
+      if [[ -z "${loader_id}" || "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "${loader_id}")" != "exited:0" ]]; then
+        echo "Snapshot loader must finish successfully before registry installation" >&2
+        exit 1
+      fi
+      python3 "${script_dir}/node_resource_guard.py" "${node_env}" script-registry-installer
+      compose up -d --no-deps --force-recreate script-registry-installer
+    else
+      compose up -d --force-recreate script-registry-installer
+    fi
     ;;
   wait-indexer)
     require_node_env
@@ -410,6 +426,9 @@ case "${action}" in
       "usdb-indexer" \
       --require-consensus-ready
     if [[ "$(node_env_value USDB_RESOURCE_MODE)" == "auto" || "$(node_env_value SNAPSHOT_MODE)" == "assumeutxo" ]]; then
+      # Check the final group before stopping an existing writer. Each job below
+      # must still recheck the inventory after the old writer has actually exited.
+      python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-chain usdb-control-plane
       # A retry may find only one chain service running. Release the chain's
       # allocation and database before chain-init reuses the same budget slot.
       quiesce_runtime_services usdb-chain
@@ -419,6 +438,7 @@ case "${action}" in
         jobs+=(paired-checkpoint-recovery)
       fi
       for job in "${jobs[@]}"; do
+        python3 "${script_dir}/node_resource_guard.py" "${node_env}" "${job}"
         compose up -d --no-deps "${job}"
         job_id="$(compose ps --all --quiet "${job}")"
         if [[ -z "${job_id}" || "$(docker wait "${job_id}")" != "0" ]]; then
@@ -430,6 +450,7 @@ case "${action}" in
         "${bitcoin_runner}" wait
       check_readiness "$(host_rpc_url BH_BIND_PORT 28010)" balance-history --require-consensus-ready
       check_readiness "$(host_rpc_url USDB_INDEXER_BIND_PORT 28020)" usdb-indexer --require-consensus-ready
+      python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-chain usdb-control-plane
       compose up -d --no-deps usdb-chain usdb-control-plane
     else
       compose up -d usdb-chain-init usdb-chain usdb-control-plane
@@ -448,7 +469,9 @@ case "${action}" in
       python3 "${script_dir}/usdb_node.py" --node-env "${node_env}" mining validate-start
     fi
     # Wait for the old writer to exit before Compose can create its replacement.
+    python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-chain
     quiesce_runtime_services usdb-chain
+    python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-chain
     compose up -d --no-deps --force-recreate usdb-chain
     restore_runtime_restart_policy usdb-chain
     ;;

@@ -40,6 +40,25 @@ usdb-node up
 
 更换档位时，原档位的默认上限随新档位调整，已有自定义上限和外部服务预留保留；同一命令中显式指定的上限优先。若旧值恰好等于原默认值，工具无法区分它是否曾被手工设置；需要固定该值时，请在命令中再次指定。只修改百分比或单个上限时，其余现有上限保留。
 
+## 只读试算全新节点
+
+原生 AssumeUTXO 工具包支持以下对照。先用 `usdb-node resources --help` 确认当前版本提供这些参数。
+
+```bash
+usdb-node resources --bootstrap-schedule auto --host-memory-gb 32
+usdb-node resources --bootstrap-schedule staged --host-memory-gb 24 --json
+```
+
+这里的 `auto` 表示已发布的初始化顺序。磁盘选择由单独的 `--storage-profile` 管理。
+`--host-memory-gb` 使用十进制整数 GB，表示扣除外部服务预留前的模拟容量。省略时取当前有效容量。
+已有自动配置沿用磁盘档、内存百分比、外部预留和显式封顶，按全新节点从第一阶段计算。
+未配置时采用 balanced、90%、无外部预留和普通 full 节点。手工管理模式不参与自动预算试算。
+
+`staged` 是实验预算，扣除外部预留后需至少 24 GB。试算要求 full 状态并关闭 Ord、txindex 和 tracing。
+工具不会变更已有功能、写入配置、操作容器或选择新的运行策略。实际新装门槛仍为 32 GB。
+请勿在 `node.env` 手工启用 staged。试算成功仅说明能分配预算，仍需在独立环境验证快照导入和同步。
+诊断已有节点的容量和缩容恢复时，请使用不带试算参数的 `usdb-node resources`。
+
 ## 百分比怎样计算
 
 推荐节点独占机器。默认比例为 **90%**，可选择 **80%～90%**，这是整套节点服务的内存池上限，不是 Core 单独使用的比例。

@@ -272,7 +272,15 @@ wait_ready() {
 }
 
 start_bitcoin() {
-  local container_id
+  local container_id option
+  if [[ "$(env_value USDB_RESOURCE_MODE "${node_env}")" == "auto" ]]; then
+    for option in "$@"; do
+      case "${option}" in
+        --force-recreate|--no-deps|--no-build) ;;
+        *) echo "Unsupported managed Bitcoin start option" >&2; return 2 ;;
+      esac
+    done
+  fi
   command -v docker >/dev/null 2>&1 || {
     echo "docker is required" >&2
     exit 1
@@ -281,6 +289,7 @@ start_bitcoin() {
   validate_bitcoin_runtime
   ensure_network
   compose config --quiet
+  python3 "${script_dir}/node_resource_guard.py" "${node_env}" btc-node
   compose up -d "$@" btc-node
   container_id="$(compose ps --all --quiet btc-node)"
   if [[ -z "${container_id}" ]]; then
@@ -339,6 +348,7 @@ case "${action}" in
       [[ $# == 1 && "$1" == "--retry-interrupted-load" ]] || { usage >&2; exit 2; }
       export BTC_ASSUMEUTXO_RETRY_INTERRUPTED_LOAD=1
     fi
+    python3 "${script_dir}/node_resource_guard.py" "${node_env}" btc-snapshot-bootstrap
     compose up -d --no-deps btc-snapshot-bootstrap
     ;;
   bootstrap-progress)

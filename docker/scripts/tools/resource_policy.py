@@ -44,6 +44,11 @@ SERVICE_MEMORY_KEYS = {
     "paired-checkpoint-recovery": "USDB_CHECKPOINT_VERIFY_MEMORY_LIMIT",
     "usdb-control-plane": "CONTROL_PLANE_MEMORY_LIMIT",
 }
+ACTIVE_CONTAINER_STATES = frozenset({"running", "restarting", "paused"})
+INACTIVE_CONTAINER_STATES = frozenset({"created", "exited", "dead"})
+BITCOIN_SERVICES = frozenset({"btc-node", "btc-snapshot-bootstrap", "usdb-control-plane", "ord-server"})
+CHAIN_SERVICES = frozenset({"usdb-chain", "usdb-chain-init", "paired-checkpoint-recovery"})
+LEGACY_JOBS = frozenset({"snapshot-loader", "script-registry-installer", "paired-checkpoint-recovery"})
 MANUAL_DEFAULTS = {
     "BTC_BOOTSTRAP_MEMORY_LIMIT": "512m",
     "ORD_MEMORY_LIMIT": "4g",
@@ -175,11 +180,28 @@ class ResourcePlan:
     ord_resource_policy: str = "adaptive-v1"
 
     @property
+    def budgeted_keys(self) -> set[str]:
+        """Count each reserved ceiling once, including unused legacy reservations."""
+        if self.phase == "bitcoin":
+            return set(self.limits) & {SERVICE_MEMORY_KEYS[name] for name in BITCOIN_SERVICES}
+        return set(self.limits)
+
+    @property
+    def allowed_services(self) -> set[str]:
+        """The phase and snapshot backend restrict starts even when a limit is reserved."""
+        keys = self.budgeted_keys
+        services = {name for name, key in SERVICE_MEMORY_KEYS.items() if key in keys}
+        if "BTC_BOOTSTRAP_MEMORY_LIMIT" in keys:
+            services -= LEGACY_JOBS
+        if self.phase in {"bitcoin", "overlap"}:
+            services -= CHAIN_SERVICES
+        return services
+
+    @property
     def total_bytes(self) -> int:
-        """Budget Bitcoin plus its private monitor during IBD; reserve other services after handoff."""
+        """Sum the concurrent reservations, including the host and external services."""
         return self.reserve_bytes + self.external_services_bytes + sum(
-            amount for key, amount in self.limits.items()
-            if self.phase != "bitcoin" or key in {"BTC_MEMORY_LIMIT", "BTC_BOOTSTRAP_MEMORY_LIMIT", "CONTROL_PLANE_MEMORY_LIMIT", "ORD_MEMORY_LIMIT"}
+            self.limits[key] for key in self.budgeted_keys
         )
 
     def environment(self) -> dict[str, str]:
@@ -211,6 +233,50 @@ class ResourcePlan:
                 "ORD_STEADY_INDEX_CACHE_BYTES": str(self.ord_steady_cache_bytes)}
                if self.ord_steady_cache_bytes is not None else {}),
         }
+
+
+def check_concurrent_services(plan: ResourcePlan, containers: dict[str, dict],
+                              starting: tuple[str, ...] = ()) -> int:
+    """Validate the observed inventory and the requested start group against one committed plan."""
+    allowed = plan.allowed_services
+    reserved = plan.budgeted_keys
+    active = {}
+    for service, item in containers.items():
+        if service not in SERVICE_MEMORY_KEYS or not isinstance(item, dict):
+            raise ValueError("unbudgeted service or invalid Docker container inventory")
+        state = item.get("state")
+        if isinstance(state, str) and state in INACTIVE_CONTAINER_STATES:
+            continue
+        if not isinstance(state, str) or state not in ACTIVE_CONTAINER_STATES:
+            raise ValueError(f"unknown container state for {service}; cannot verify concurrent memory")
+        active[service] = item
+    slots = {}
+    total = plan.reserve_bytes + plan.external_services_bytes
+    for service in sorted(set(active).union(starting)):
+        # Existing v1/v2 jobs may finish against a reserved slot during handoff.
+        # This never grants a new start, or permits use of an unreserved slot.
+        if service not in allowed and (starting or SERVICE_MEMORY_KEYS[service] not in reserved):
+            phase = "exclusive Bitcoin memory phase" if plan.phase == "bitcoin" else plan.phase
+            raise ValueError(f"{service} is not permitted during {phase}")
+        key = SERVICE_MEMORY_KEYS[service]
+        if key in slots:
+            raise ValueError(f"concurrent {slots[key]} and {service} cannot share {key}")
+        slots[key] = service
+        ceiling = plan.limits[key]
+        limit = ceiling
+        if service in active:
+            item = active[service]
+            limit = item.get("memory")
+            if type(limit) is not int or not 0 < limit <= ceiling:
+                raise ValueError(f"{service} has an unbounded or stale container memory limit; resource transition is incomplete")
+            if (service == "ord-server" and plan.ord_deferred and
+                    item.get("environment", {}).get("ORD_STARTUP_DEFERRED") != "1"):
+                raise ValueError("Ord has not adopted the waiting supervisor budget; resource transition is incomplete")
+        # Compose may recreate a smaller existing container at its full ceiling.
+        total += ceiling if service in starting else limit
+    if total > plan.host_memory_bytes:
+        raise ValueError("actual concurrent container limits plus reserve exceed host memory")
+    return total
 
 
 def build_resource_plan(host_memory: int, phase: str, env: dict[str, str]) -> ResourcePlan:
@@ -469,13 +535,8 @@ def _base_resource_plan(host_memory: int, phase: str, env: dict[str, str]) -> Re
     return plan
 
 
-def _profile_plan(host_memory: int, phase: str, env: dict[str, str]) -> ResourcePlan:
-    """Split a bounded node pool; disk profiles change shares, never host safety.
-
-    MemAvailable includes reclaimable cache and is not an allocation boundary.
-    Persisted host/cgroup capacity and explicit external reservations make this
-    calculation reproducible across restarts and safe to validate offline.
-    """
+def bootstrap_pool(host_memory: int, env: dict[str, str], minimum: int) -> tuple[int, int, int]:
+    """Return external reserve, node pool and percentage using stable capacity only."""
     profile = env["USDB_STORAGE_PROFILE"]
     if profile not in STORAGE_PROFILES:
         raise ValueError("USDB_STORAGE_PROFILE must be balanced or slow-disk")
@@ -484,9 +545,17 @@ def _profile_plan(host_memory: int, phase: str, env: dict[str, str]) -> Resource
         raise ValueError("USDB_RESOURCE_MEMORY_PERCENT must be an integer between 80 and 90")
     external = external_services_budget(env)
     usable = host_memory - external
-    if usable < MIN_HOST_MEMORY_BYTES:
-        raise ValueError("external services must leave at least 32 GB for the node and system")
+    if usable < minimum:
+        raise ValueError(f"external services must leave at least {minimum // 1_000_000_000} GB for the node and system")
     pool = min(usable * int(percentage) // 100, usable - 4 * GIB) // MIB * MIB
+    return external, pool, int(percentage)
+
+
+def _profile_plan(host_memory: int, phase: str, env: dict[str, str]) -> ResourcePlan:
+    """Split a bounded node pool; disk profiles change shares, never host safety."""
+    profile = env["USDB_STORAGE_PROFILE"]
+    external, pool, percentage = bootstrap_pool(host_memory, env, MIN_HOST_MEMORY_BYTES)
+    usable = host_memory - external
     reserve = usable - pool
     caps = {key: memory_bytes(env.get(key, default), key)
             for key, default in resource_cap_defaults(env).items() if key != "USDB_EXTERNAL_MEMORY_BUDGET"}
@@ -581,6 +650,8 @@ def same_host_memory_capacity(recorded: int, observed: int) -> bool:
 
 def validate_resource_environment(env: dict[str, str], host_memory: int | None = None) -> None:
     """Validate persisted budgets without guessing host RAM inside a service container."""
+    if env.get("USDB_BOOTSTRAP_SCHEDULE", "auto") != "auto":
+        raise ValueError("only auto bootstrap can be deployed; use resources --bootstrap-schedule for previews")
     minimum = (MIN_RUNTIME_MEMORY_BYTES if resource_mode(env) == "auto" and runtime_policy(env)
                and chain_resources_ready(env) else MIN_HOST_MEMORY_BYTES)
     if host_memory is not None and host_memory < minimum:

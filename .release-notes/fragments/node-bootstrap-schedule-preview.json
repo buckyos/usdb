@@ -1,0 +1,14 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "node-bootstrap-schedule-preview",
+  "type": "added",
+  "scopes": ["node-runtime", "deployment", "bitcoin", "balance-history"],
+  "summary": "Preview fresh bootstrap schedules and check concurrent service limits before managed startup",
+  "details": [
+    "Native auto-managed nodes can compare the current schedule with a read-only staged budget for 24 GB net capacity using usdb-node resources --bootstrap-schedule. The preview neither changes installed settings nor enables lower-memory deployment.",
+    "Managed starts check both Compose projects, reject unknown or conflicting allocations and prevent simultaneous use of a shared limit by a loader and its writer. Existing bootstrap and recovery thresholds are unchanged."
+  ],
+  "operator_actions": [],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": false},
+  "references": []
+}

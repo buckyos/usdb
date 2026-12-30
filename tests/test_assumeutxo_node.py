@@ -30,7 +30,7 @@ import usdb_p2p as p2p
 from runtime_compatibility import build_runtime_compatibility
 from common.controller_status import ControllerStatusFixture
 from common.native_node import NativeRuntime, ORIGIN, native_kit
-from common.native_docker import install_docker_recorder
+from common.native_docker import install_docker_recorder, mock_guard_memory
 from common.p2p import HOST, V6
 
 
@@ -183,6 +183,7 @@ class NativeBundleTests(unittest.TestCase):
         layout = native_kit(self.root)
         self.configure(layout)
         binary = install_docker_recorder(self.root / "bin")
+        mock_guard_memory(binary, 64 * policy.GIB)
         calls = self.root / "docker-calls.jsonl"
         environment = {**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"],
                        "PYTHONDONTWRITEBYTECODE": "1", "NATIVE_DOCKER_CALLS": str(calls),
@@ -206,6 +207,30 @@ class NativeBundleTests(unittest.TestCase):
             result = subprocess.run(["bash", str(helper), action], capture_output=True, text=True, env=environment, timeout=15)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(calls.read_text(), "")
+
+    def test_packaged_helpers_refuse_conflicts_before_any_stop_or_start(self):
+        layout = native_kit(self.root)
+        self.configure(layout)
+        binary = install_docker_recorder(self.root / "bin")
+        mock_guard_memory(binary, 64 * policy.GIB)
+        calls = self.root / "docker-calls.jsonl"
+        original = layout.node_env.read_bytes()
+        # Simulate a downstream writer restored by Docker during Bitcoin-only IBD.
+        inventory = [dict(State=dict(Status="paused", ExitCode=0), HostConfig=dict(Memory=policy.GIB),
+                          Config=dict(Image="chain", Labels={"com.docker.compose.service": "usdb-chain"}))]
+        env = {**node._helper_environment(layout), "PATH": str(binary) + os.pathsep + os.environ["PATH"],
+               "PYTHONDONTWRITEBYTECODE": "1", "NATIVE_DOCKER_CALLS": str(calls),
+               "NATIVE_INVENTORY": json.dumps(inventory)}
+        for runner, action in (("bitcoin", "start"), ("bitcoin", "bootstrap-start"), ("runtime", "recreate-chain")):
+            with self.subTest(action=action):
+                calls.write_text("")
+                script = layout.kit_root / f"docker/scripts/tools/run_testnet_{runner}.sh"
+                result = subprocess.run(["bash", str(script), action], capture_output=True, text=True, env=env, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("exclusive Bitcoin memory phase", result.stderr)
+                commands = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertFalse(any(set(cmd) & {"up", "kill", "stop", "update", "down"} for cmd in commands))
+                self.assertEqual(layout.node_env.read_bytes(), original)
 
     def test_progress_reports_independent_background_and_does_not_trust_seal_journal(self):
         layout = native_kit(self.root)

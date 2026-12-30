@@ -79,6 +79,7 @@ from resource_policy import (  # noqa: E402
     runtime_policy,
     resource_phases,
     chain_resources_ready,
+    check_concurrent_services,
     SERVICE_MEMORY_KEYS,
     build_resource_plan,
     effective_memory_bytes,
@@ -88,6 +89,7 @@ from resource_policy import (  # noqa: E402
     validate_resource_environment,
 )
 from node_progress_timing import ProgressTiming, service_elapsed  # noqa: E402
+import node_bootstrap_schedule as bootstrap  # noqa: E402
 import node_observation  # noqa: E402
 from node_resource_metrics import (  # noqa: E402
     SERIALIZE_RESERVE_SECS, capture_probes, remaining, trace_helper, trace_chain_rpc,
@@ -1134,6 +1136,53 @@ def print_query_mode(layout: ReleaseLayout, *, json_output: bool) -> None:
         print(f"Configured query mode: role={report['role']}, state={mode}, "
               f"private HTTP tracing={'on' if tracing == '1' else 'off'}")
         print("Historical coverage is unverified. Archive retains future states; it does not restore pruned history.")
+
+
+def print_bootstrap_preview(layout: ReleaseLayout, args: argparse.Namespace) -> None:
+    """Simulate a clean install, keeping the deployed plan and shrink diagnostics separate."""
+    if layout.snapshot.get("status") != "native":
+        raise ValueError("bootstrap schedule preview requires a native AssumeUTXO release")
+    env = (read_env(layout.node_env) if layout.node_env.is_file() else
+           {"SNAPSHOT_MODE": "assumeutxo", "USDB_RESOURCE_MODE": "auto"})
+    if args.host_memory_gb is not None and not 0 < args.host_memory_gb * 1_000_000_000 < 2**63:
+        raise ValueError("--host-memory-gb must be positive whole decimal GB within the signed byte range")
+    host = effective_memory_bytes()
+    memory = host if args.host_memory_gb is None else args.host_memory_gb * 1_000_000_000
+    schedule = bootstrap.SCHEDULES[args.bootstrap_schedule]
+    plans = bootstrap.preview(memory, schedule, env)
+    phases = []
+    for plan in plans:
+        limits = {key: plan.limits[key] for key in sorted(plan.budgeted_keys)}
+        phases.append(dict(phase=plan.phase, limits=limits, allowed_services=sorted(plan.allowed_services),
+                           runtime_budget=plan.runtime_budget or ("compact" if plan.compact_runtime else "bootstrap"),
+                           dbcache_mib=plan.dbcache_mib, external_services_bytes=plan.external_services_bytes,
+                           bh_cache_bytes=plan.utxo_cache_bytes + plan.balance_cache_bytes if plan.phase != "bitcoin" else 0,
+                           system_reserve_bytes=plan.reserve_bytes, budget_bytes=plan.total_bytes,
+                           unallocated_bytes=memory - plan.total_bytes))
+    report = dict(schema_version="usdb-node-bootstrap-preview:v1", preview_only=True,
+                  mutually_exclusive_services=[["usdb-chain-init", "usdb-chain"]],
+                  bootstrap_schedule=schedule.name, experimental=schedule != bootstrap.STANDARD,
+                  effective_host_memory_bytes=host, preview_host_memory_bytes=memory,
+                  minimum_net_memory_bytes=schedule.minimum_bytes, tip_stable_seconds=schedule.tip_stable_seconds,
+                  storage_profile=plans[0].storage_profile, memory_percent=plans[0].memory_percent, phases=phases)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+    print(f"Fresh bootstrap preview only: {schedule.name}, {memory / 1e9:.2f} GB "
+          f"(actual host: {host / 1e9:.2f} GB), {plans[0].storage_profile}, {plans[0].memory_percent}%")
+    if report["experimental"]:
+        print("Experimental budget only. Fresh deployment still requires 32 GB. No configuration changed.")
+    print("Data handoff: verified snapshot and completed preparation" +
+          (f", foreground tip stable for {schedule.tip_stable_seconds}s" if schedule.tip_stable_seconds else ""))
+    for item in phases:
+        limits = item["limits"]
+        print(f"{item['phase']}/{item['runtime_budget']}: Core={limits['BTC_MEMORY_LIMIT'] / 2**30:.2f} GiB "
+              f"(dbcache={item['dbcache_mib']} MiB), BH={limits.get('BH_MEMORY_LIMIT', 0) / 2**30:.2f} GiB "
+              f"(cache={item['bh_cache_bytes'] / 2**30:.2f} GiB), system={_human_bytes(item['system_reserve_bytes'])}, "
+              f"external={_human_bytes(item['external_services_bytes'])}, free budget={_human_bytes(item['unallocated_bytes'])}")
+        print("  Allowed services: " + ", ".join(item["allowed_services"]))
+        if "usdb-chain-init" in item["allowed_services"]:
+            print("  Chain initialization and the chain process share one limit and must run separately.")
 
 
 def print_resource_plan(layout: ReleaseLayout, *, json_output: bool) -> None:
@@ -2770,6 +2819,13 @@ def _resource_containers(layout: ReleaseLayout) -> dict[str, dict[str, Any]]:
             ids.append(identifier)
     if not ids:
         return {}
+    return _inspect_resource_containers(ids)
+
+
+def _inspect_resource_containers(ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Validate the full Docker response before projecting non-secret memory fields."""
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate Docker container inventory")
     result = subprocess.run(["docker", "inspect", *ids], check=True, capture_output=True,
                             text=True, timeout=remaining(15))
     containers = {}
@@ -2838,24 +2894,7 @@ def _resource_container_matches(container: dict[str, Any] | None,
 def _check_running_resource_budget(env: dict[str, str], containers: dict[str, dict[str, Any]]) -> None:
     """Account for actual concurrent containers, including unfinished one-shot jobs."""
     plan = build_resource_plan(int(env["USDB_RESOURCE_HOST_MEMORY_BYTES"]), env["USDB_RESOURCE_PHASE"], env)
-    total = plan.reserve_bytes + plan.external_services_bytes
-    for service, container in containers.items():
-        if container["state"] not in {"running", "restarting", "paused"}:
-            continue
-        if (plan.phase == "bitcoin" and service not in {"btc-node", "usdb-control-plane"}
-                and not (service == "ord-server" and env.get("USDB_MINTING_ENABLED") == "1")
-                and not (env.get("SNAPSHOT_MODE") == "assumeutxo" and service == "btc-snapshot-bootstrap")):
-            raise ValueError(f"{service} is active during the exclusive Bitcoin memory phase; "
-                             "downstream services require overlap or steady resources")
-        if (service == "ord-server" and plan.ord_deferred and
-                container.get("environment", {}).get("ORD_STARTUP_DEFERRED") != "1"):
-            raise ValueError("Ord has not adopted the waiting supervisor budget; resource transition is incomplete")
-        limit = container["memory"]
-        if limit <= 0 or limit > plan.limits.get(SERVICE_MEMORY_KEYS[service], 0):
-            raise ValueError(f"{service} has an unbounded or stale container memory limit; resource transition is incomplete")
-        total += limit
-    if total > plan.host_memory_bytes:
-        raise ValueError("actual concurrent container limits plus reserve exceed host memory")
+    check_concurrent_services(plan, containers)
 
 
 def _resource_plan_id(env: dict[str, str], target: str) -> str:
@@ -3138,10 +3177,6 @@ def _start_optional_ord(layout: ReleaseLayout, *, output_to_stderr: bool) -> Non
         validate_resource_environment(env, effective_memory_bytes())
         if resource_mode(env) == "auto":
             containers = _resource_containers(layout)
-            _check_running_resource_budget(env, containers)
-            # Include the proposed allocation even if the supervisor was never created.
-            containers["ord-server"] = dict(state="running", memory=int(env["ORD_MEMORY_LIMIT"]),
-                environment={"ORD_STARTUP_DEFERRED": env.get("ORD_STARTUP_DEFERRED", "0")})
             _check_running_resource_budget(env, containers)
         run_helper(layout, "run_testnet_runtime.sh", ["up-ord"], output_to_stderr=output_to_stderr)
     except usdb_minting.OrdCapacityError as error:
@@ -6480,6 +6515,9 @@ def build_parser() -> argparse.ArgumentParser:
     resource_policy.add_argument("--mode", choices=("auto", "manual"), required=True, help="auto computes capped service budgets; manual preserves operator-controlled limits")
     _add_resource_cap_arguments(resource_policy)
     resource_preview = subparsers.add_parser("resources", help="Preview proportional resource budgets and caps for every phase")
+    resource_preview.add_argument("--bootstrap-schedule", choices=tuple(bootstrap.SCHEDULES),
+                                  help="simulate a fresh native install only: auto (released) or staged (experimental)")
+    resource_preview.add_argument("--host-memory-gb", type=int, help="simulate decimal GB before external reserves; requires --bootstrap-schedule")
     resource_preview.add_argument("--json", action="store_true", help="print resource budgets as JSON; these are ceilings, not live usage")
     minting_parser = subparsers.add_parser("set-minting", help="Enable or disable local Ord while stopped; retain index data")
     minting_parser.add_argument("--enabled", choices=("on", "off"), required=True, help="on enables Ord/txindex for local minting; off retains Ord data; requires a stopped node")
@@ -6927,7 +6965,12 @@ def _execute_command(layout: ReleaseLayout, args: argparse.Namespace) -> int:
         set_resource_policy(layout, args.mode, _resource_caps_from_args(args))
         print_resource_plan(layout, json_output=False)
     elif args.command == "resources":
-        print_resource_plan(layout, json_output=args.json)
+        if args.bootstrap_schedule:
+            print_bootstrap_preview(layout, args)
+        elif args.host_memory_gb is not None:
+            raise ValueError("--host-memory-gb requires --bootstrap-schedule")
+        else:
+            print_resource_plan(layout, json_output=args.json)
     elif args.command == "set-query-mode":
         set_query_mode(layout, state_mode=args.state_mode, tracing=args.tracing)
         print_query_mode(layout, json_output=False)
@@ -7152,11 +7195,15 @@ def main() -> int:
         return 130
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         from node_resource_lifecycle import ResourceActionRequired
-        if args.command in {"up", "mining", "sourcedao", "peers", "version", "config", "top", "upgrade-plan", "upgrade-release", "upgrade-status", "upgrade-cleanup"} and getattr(args, "json", False):
+        bootstrap_preview = args.command == "resources" and (args.bootstrap_schedule or args.host_memory_gb is not None)
+        if getattr(args, "json", False) and (bootstrap_preview or args.command in {
+                "up", "mining", "sourcedao", "peers", "version", "config", "top", "upgrade-plan",
+                "upgrade-release", "upgrade-status", "upgrade-cleanup"}):
             print(
                 json.dumps(
                     {
-                        "schema_version": NODE_UP_SCHEMA_VERSION if args.command == "up" else f"usdb-node-{args.command}:v1",
+                        "schema_version": ("usdb-node-bootstrap-preview:v1" if bootstrap_preview else
+                                           NODE_UP_SCHEMA_VERSION if args.command == "up" else f"usdb-node-{args.command}:v1"),
                         "outcome": "manual_action_required" if isinstance(error, ResourceActionRequired) else "error",
                         **({"recovery": error.recovery} if isinstance(error, ResourceActionRequired) else {}),
                         "error": str(error),

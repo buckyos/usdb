@@ -12,6 +12,7 @@ import time
 
 import usdb_node as node
 import bitcoin_startup_progress
+from node_bootstrap_schedule import DataHandoff, STANDARD
 from node_resource_metrics import CHECKPOINT, DEADLINE
 from bitcoin_import_progress import read_import_progress, timestamp
 from bitcoin_release import UTXO_SIZE
@@ -107,6 +108,8 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
     deadline, heartbeat = time.monotonic() + sync_timeout_secs, 0.0
     started = set()
     preparation_retries = 0
+    # Only the released schedule can drive live services. Candidate profiles are read-only.
+    handoff = DataHandoff(STANDARD)
     while time.monotonic() < deadline:
         env = node.read_env(layout.node_env)
         containers = node._resource_containers(layout)
@@ -145,11 +148,14 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
         tip_ready = core.get("tip_ready") is True
         phase = env.get("USDB_RESOURCE_PHASE", "manual")
         progress_monitor.set_phase("native-" + phase)
-        if baseline and prepared and managed and phase == "bitcoin":
+        data_ready = handoff.observe(core, prepared=prepared,
+                                     started_at=containers.get("btc-node", {}).get("started_at"),
+                                     now=time.monotonic())
+        if data_ready and managed and phase == "bitcoin":
             node._transition_resources(layout, "overlap", output_to_stderr=output_to_stderr)
             started.clear()
             continue
-        if baseline and prepared:
+        if data_ready:
             need_start = False
             for service in ("balance-history", "usdb-indexer"):
                 current = containers.get(service)

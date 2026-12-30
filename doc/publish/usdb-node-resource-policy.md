@@ -110,10 +110,38 @@ BH 的所有配置仍校验：
 UTXO cache + balance cache <= BH memory limit × (pressure threshold - 10) / 100
 ```
 
-snapshot-loader 与 BH、chain-init 与 chain 分别按顺序复用预算槽位；实际容器检查仍逐个
-计算并发实例，不因逻辑上应当顺序运行而漏算异常并发。后台资源切换会等待一次性作业退出。
+### 全新节点的调度与预算预览
+
+调度决定何时启动下游，磁盘档决定标准预算的分配比例。现有部署继续执行原时序。
+原生模式在实时基线有效、快照准备进程成功退出后才可交接。候选 staged 还要求同一 Core 实例前台连续就绪 60 秒。
+RPC 未知、基线或准备条件失效、实例重启、观测间隔超过 15 秒都会使候选计时重新开始。
+候选调度仅供[离线预算试算](../handbook/node/resources.md#只读试算全新节点)和测试，控制器不会选择该调度。
+
+| 候选阶段 | 同时预留的服务额度 | 应用缓存 |
+| --- | --- | --- |
+| bitcoin | Core 16 GiB、快照辅助进程 512 MiB、控制台 512 MiB | Core dbcache 4096 MiB |
+| overlap | Core 7.75 GiB、BH 8 GiB、索引器 1 GiB、快照辅助进程和控制台各 512 MiB | Core dbcache 1536 MiB、BH 合计 3 GiB |
+| catchup | 复用现有 core-catchup 和链启动检查 | 沿用运行期缓存 |
+| steady | 复用 compact 和稳定性检查 | 沿用运行期缓存 |
+
+前两阶段在扣除外部服务预留后至少需要 24,000,000,000 字节，仍保留至少 4 GiB 系统空间。
+缓存包含在容器上限内。试算会检查所有可达阶段，若用户的封顶无法满足候选要求则报告冲突。
+`limits` 按额度键列出预留，`allowed_services` 给出该阶段可启动的服务，仍须遵守互斥关系和依赖。
+标准方案会保留历史配置中的后续服务预留。候选方案只在前两阶段释放暂时用不到的预留。
+
+Bitcoin Core 31.1 在[快照导入循环](https://github.com/bitcoin/bitcoin/blob/v31.1/src/validation.cpp#L5387-L5408)
+中检查缓存压力，达到临界值会提前写盘。容器硬上限还覆盖其他内存和文件页。
+若回收不足，[内核可能在该 cgroup 内触发 OOM](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)。
+低内存验证应分别改变容器限额和 dbcache，记录导入耗时、写回、PSI、进度和 OOM 事件。
 
 ## 4. 安全切换与中断恢复
+
+自动模式在 Compose 启动前检查 Bitcoin 和运行时两个项目。把运行、重启、暂停中的服务和本次拟启动的服务
+合并核算。同名服务重建时按计划上限计一次。snapshot-loader 与 BH、usdb-chain-init 与 usdb-chain
+分别共享额度，必须先退出再复用。后台切换仍等待一次性任务结束。旧版已预留的在途任务可以收尾，
+不能据此越过阶段提前启动。容器状态未知、清单不完整、无限额、超额、同一服务多实例或环境变量覆盖
+受管额度时会阻止启动。发生冲突时先核对容器状态、资源预览和当前终端环境。保持由工具包编排启动，
+直接调用 Docker 和 Docker 自主恢复不经过启动前检查。
 
 每次切换先把目标 phase、预算、计划摘要和待恢复服务原子写入 `node.resources.json` 并刷盘。
 仅停止需要改变容器额度/应用缓存的服务及其写入依赖：Core 改动会先停 chain、indexer、BH；
