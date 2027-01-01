@@ -223,7 +223,7 @@ def _exclusive(layout, env, services):
     """Reject project races and other Docker writers, including parent bind mounts."""
     paths = {name: Path(env[key]).resolve() for name, key in DATA_KEYS.items() if name in services}
     expected = set(services)
-    for item in node_rebuild.containers(timeout=lambda: remaining(8)):
+    for item in node_rebuild.containers(timeout=lambda: remaining(8), restart_check=True):
         labels = item.get("labels") or {}
         project = labels.get("com.docker.compose.project")
         mounts = {Path(m["Source"]).resolve() for m in item["mounts"]

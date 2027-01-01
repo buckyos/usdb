@@ -282,6 +282,18 @@ usdb-node controller status
 
 VM 重启时，有效内存可能相差少量页面。仅在漂移不超过原容量 0.1% 和 16 MiB 两者中的较小值时，v2 自动预算可按现值复算系统预留。服务限额、缓存和外部预留都必须不变，所有可达阶段继续满足实际容量及最低门槛。只读检查不修改原资源计划。超出容差时按 `usdb-node resources` 的实际提示处理。
 
+Docker 异常关机后可能留下已退出、无名称、无 Compose 项目和服务标签的临时容器记录。仅重启时的写入者检查会跳过这样的记录。若预期服务缺失、仍有运行中的容器无法检查，或可写目录有冲突，仍需人工处理。请勿用清理全部 Docker 容器来绕过检查。
+
+### 归档首节点的本地出块
+
+配套升级工具包和链镜像后，受管节点在启动或重建链容器时检查矿工授权。记录为 `first-node` 且使用 `archive` 的矿工会自动启用 `--miner.usdb-durable-head`，无需再次声明首节点或改动收益地址。普通 full 节点仍可能从最近可用的状态恢复并向对等节点补块。单独升级工具包、安装后未重建容器或仅看到 `eth_mining=true` 都不足以证明保护已经生效。
+
+1. 用 `usdb-node status` 和 `usdb-node mining status` 检查实际角色、参数和挖矿进度。切换资源阶段时，链容器可能重启并重新生成 DAG。请继续确认新区块高度和哈希。
+2. 新版归档首节点首次本地主链封块后，链日志应出现 `Persisted USDB local canonical head`。停机备份、迁盘和恢复时，保持数据目录内 `geth/usdb-local-head.json` 与 `geth/chaindata`、节点身份及原有授权一致。检查点不包含密钥，无法独立恢复区块。
+3. 如果出现 `USDB durable head unavailable` 或 `USDB mining halted pending storage review`，先保留原始日志、检查点和数据库。检查磁盘可写性、剩余空间、I/O 错误和上次运行记录，与可信节点比对相同高度的块哈希和父链。不要删除检查点、重写链头或强制重新授权。排除存储故障并确认数据一致后再重启。
+
+参见[首节点持久性实验与限制](../../publish/usdb-first-node-head-durability.md)。虚拟机强停验收不覆盖物理盘断电。
+
 ### 计划维护与保持停机
 
 正常主机维护前先执行 `usdb-node down` 并等待成功，再通过主机管理流程重启。默认配置的后台编排已启用开机启动，开机后会继续检查和启动节点；重新登录后确认 `status` 和 `peers status`。

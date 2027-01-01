@@ -27,6 +27,23 @@ def stamp(delta):
     return datetime.fromtimestamp(SINCE + delta, timezone.utc).isoformat()
 
 
+class RestartInventoryTests(unittest.TestCase):
+    def test_only_anonymous_exited_non_project_rows_are_skipped_on_restart(self):
+        ids = [f"{i:064x}" for i in range(6)]
+        descriptions = ['exited "" "" ""', 'running "" "" ""', 'exited "" "node" ""',
+                        'exited "helper" "" ""', 'exited "" "" "chain"', 'restarting "" "" ""']
+        listing = "\n".join(f"{i} {s}" for i, s in zip(ids, descriptions))
+        with mock.patch.object(restart.node_rebuild, "command", return_value=listing):
+            self.assertEqual(restart.node_rebuild._restart_inventory(lambda: 8), ids[1:])
+        for invalid in ("unknown", listing + "\n" + listing):
+            with mock.patch.object(restart.node_rebuild, "command", return_value=invalid):
+                with self.assertRaises(ValueError):
+                    restart.node_rebuild.containers(restart_check=True)
+        with mock.patch.object(restart.node_rebuild, "command", side_effect=[ids[0], ValueError("inspect")]):
+            with self.assertRaisesRegex(ValueError, "inspect"):
+                restart.node_rebuild.containers()
+
+
 class RestartTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()

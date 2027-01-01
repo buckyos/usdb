@@ -277,6 +277,15 @@ def container_matches(layout: node.ReleaseLayout, env, runtime):
     return True
 
 
+def durable_head_requested(env, operation):
+    """This policy never grants mining authority. Only the checked founder uses it."""
+    from validate_network_bundle import chain_query_settings
+    plan = operation.get("plan")
+    peer = plan.get("peer") if isinstance(plan, dict) else None
+    return (env.get("USDB_NODE_ROLE") == "miner" and isinstance(peer, dict) and peer.get("mode") == "first-node"
+            and chain_query_settings(env)[0] == "archive")
+
+
 def runtime_matches(layout: node.ReleaseLayout, env, runtime):
     if runtime.get("state") != "running" or not container_matches(layout, env, runtime):
         return False
@@ -289,6 +298,10 @@ def runtime_matches(layout: node.ReleaseLayout, env, runtime):
     miner = configured["USDB_NODE_ROLE"] == "miner"
     if ("--mine" in flags and flags["--mine"] not in {"false", "0"}) != miner:
         return False
+    if miner:
+        requested = durable_head_requested(env, read_state(layout))
+        if (flags.get("--miner.usdb-durable-head") in (True, "true", "1")) != requested:
+            return False
     return not miner or (str(flags.get("--miner.threads")) == configured["USDB_MINER_THREADS"]
                          and str(flags.get("--miner.etherbase", "")).lower() == configured["USDB_MINER_ADDRESS"].lower())
 
@@ -791,17 +804,22 @@ def validate_restart(layout, env, data_binding):
     """Offline prerequisite only. validate_start still checks the live upstream epoch."""
     if env.get("USDB_NODE_ROLE", "full") == "miner":
         operation = _authorized_operation(layout, env, data_binding, {"APPLIED"})
-        plan = operation.get("plan")
-        peer = plan.get("peer") if isinstance(plan, dict) else None
-        if not isinstance(peer, dict) or peer.get("mode") not in ("first-node", "join"):
-            raise ValueError("MINING_AUTHORIZATION_REQUIRED: missing peer authorization")
-        if peer["mode"] == "first-node":
-            record = operation.get("first_node") or {}
-            if (not isinstance(record, dict) or not isinstance(peer.get("record"), dict)
-                    or record.get("binding") != data_binding
-                    or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("node_id", "")))
-                    or record["node_id"] != peer.get("record", {}).get("node_id")):
-                raise ValueError("FIRST_NODE_BINDING_MISMATCH: review the original first-node authorization")
+        _validate_peer_authorization(operation, data_binding)
+
+
+def _validate_peer_authorization(operation, data_binding):
+    plan = operation.get("plan")
+    peer = plan.get("peer") if isinstance(plan, dict) else None
+    if not isinstance(peer, dict) or peer.get("mode") not in ("first-node", "join"):
+        raise ValueError("MINING_AUTHORIZATION_REQUIRED: missing peer authorization")
+    if peer["mode"] == "first-node":
+        # During initial activation the permanent record is saved only after
+        # checking the running miner. Validate the pending declaration first.
+        record = peer.get("record")
+        if (not isinstance(record, dict) or record.get("binding") != data_binding
+                or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("node_id", "")))
+                or (operation["phase"] == "APPLIED" and operation.get("first_node") != record)):
+            raise ValueError("FIRST_NODE_BINDING_MISMATCH: review the original first-node authorization")
 
 
 def validate_start(layout: node.ReleaseLayout):
@@ -809,7 +827,9 @@ def validate_start(layout: node.ReleaseLayout):
     env = node.read_env(layout.node_env)
     if env.get("USDB_NODE_ROLE", "full") != "miner":
         return
-    operation = _authorized_operation(layout, env, binding(layout, env), {"STARTING", "APPLIED"})
+    data_binding = binding(layout, env)
+    operation = _authorized_operation(layout, env, data_binding, {"STARTING", "APPLIED"})
+    _validate_peer_authorization(operation, data_binding)
     node._validate_node_config(layout, require_runtime=True, require_bitcoin_runtime=True)
     node._validate_node_release_images(layout)
     fresh = upstream_candidate(layout, env["USDB_MINER_ADDRESS"],
@@ -817,6 +837,7 @@ def validate_start(layout: node.ReleaseLayout):
     prior_epoch = operation.get("plan", {}).get("upstream_reorg_epoch")
     if prior_epoch != fresh["upstream_reorg_epoch"]:
         raise ValueError("REORG_AFTER_PLAN: mining authorization belongs to a different upstream epoch")
+    return durable_head_requested(env, operation)
 
 
 def _phase(layout: node.ReleaseLayout, operation, phase, **fields):
@@ -1244,7 +1265,8 @@ def add_parser(subparsers):
     configure = actions.add_parser("configure", help="Advanced local mining policy; saved only, applied by up")
     configure.add_argument("--anchor-gap", required=True, help="Preferred BTC block margin (default 2; explicit 0 allowed); not a consensus rule")
     configure.add_argument("--json", action="store_true", help="print saved policy as JSON")
-    actions.add_parser("validate-start")
+    check = actions.add_parser("validate-start")
+    check.add_argument("--print-durable-head", action="store_true", help="Print the validated founder archive policy as 1 or 0")
 
 
 def execute(layout: node.ReleaseLayout, args: argparse.Namespace) -> int:
@@ -1258,7 +1280,9 @@ def execute(layout: node.ReleaseLayout, args: argparse.Namespace) -> int:
             print(report["detail"])
         return 0
     if args.mining_action == "validate-start":
-        validate_start(layout)
+        durable = validate_start(layout)
+        if getattr(args, "print_durable_head", False):
+            print("1" if durable else "0")
         return 0
     if args.mining_action == "status":
         if not math.isfinite(args.refresh_secs) or args.refresh_secs <= 0:

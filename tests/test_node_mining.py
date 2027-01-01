@@ -623,8 +623,10 @@ class MiningTests(unittest.TestCase):
 
     def test_real_compose_helper_stops_old_writer_before_chain_only_recreate(self):
         with RuntimeHelperFixture() as f:
+            f.env["USDB_MINER_DURABLE_HEAD"] = "1"
             result = f.run("recreate-chain")
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((f.root / "durability").read_text(), "0")
             commands = [json.loads(line) for line in f.calls.read_text().splitlines()]
             up = next(i for i, cmd in enumerate(commands) if cmd[0] == "compose" and "up" in cmd)
             stop = next(i for i, cmd in enumerate(commands) if cmd[0] == "kill")
@@ -632,6 +634,22 @@ class MiningTests(unittest.TestCase):
             self.assertEqual(f.state.read_text(), "running")
             for name in ("balance-history", "usdb-indexer", "btc-node", "script-registry-installer", "usdb-control-plane"):
                 self.assertFalse(any(name in cmd for cmd in commands))
+
+    def test_helper_requires_validated_durability_before_stopping_miner(self):
+        for output in ("1", "0", "", "invalid", "rejected"):
+            with self.subTest(output=output), RuntimeHelperFixture() as f:
+                f.node_env.write_text("USDB_NODE_ROLE=miner\n")
+                f.env["USDB_MINER_DURABLE_HEAD"] = "0" if output == "1" else "1"
+                (f.script.parent / "usdb_node.py").write_text(
+                    'import sys\nassert sys.argv[-3:] == ["mining", "validate-start", "--print-durable-head"]\n'
+                    + ('print(1)\nsys.exit(2)\n' if output == "rejected" else f'print({output!r})\n'))
+                result = f.run("recreate-chain")
+                if output in ("0", "1"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((f.root / "durability").read_text(), output)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(f.calls.exists())
 
     def test_disable_recovers_legacy_zero_worker_configuration(self):
         with MiningFixture() as f:

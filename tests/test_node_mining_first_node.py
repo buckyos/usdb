@@ -20,6 +20,21 @@ class Interrupted(BaseException):
 
 
 class FirstNodeTests(unittest.TestCase):
+    def test_only_authorized_archive_founders_require_synchronous_publication(self):
+        with MiningFixture() as f, redirect_stderr(io.StringIO()):
+            f.enable()
+            self.assertEqual(f.run(), 0)
+            self.assertFalse(mining.validate_start(f.layout))
+            f.update_env(USDB_CHAIN_GCMODE="archive")
+            env = node.read_env(f.layout.node_env)
+            self.assertTrue(mining.validate_start(f.layout))
+            self.assertFalse(mining.runtime_matches(f.layout, env, f.runtime))
+            f.runtime["argv"].append("--miner.usdb-durable-head")
+            self.assertTrue(mining.runtime_matches(f.layout, env, f.runtime))
+            self.assertFalse(mining.durable_head_requested(env, {"plan": {"peer": {"mode": "join"}}}))
+            self.assertTrue(mining.durable_head_requested(
+                dict(env, USDB_CHAIN_GCMODE="", USDB_CHAIN_EXTRA_ARGS="--gcmode archive"), mining.read_state(f.layout)))
+
     def test_offline_restart_rechecks_founder_authorization_without_rpc(self):
         with MiningFixture() as f, redirect_stderr(io.StringIO()):
             f.enable()
@@ -33,6 +48,19 @@ class FirstNodeTests(unittest.TestCase):
                 mining.write_state(f.layout, operation)
                 with self.assertRaisesRegex(ValueError, "FIRST_NODE_BINDING_MISMATCH"):
                     mining.validate_restart(f.layout, env, binding)
+                with self.assertRaisesRegex(ValueError, "FIRST_NODE_BINDING_MISMATCH"):
+                    mining.validate_start(f.layout)
+
+    def test_no_policy_downgrade_if_peer_plan_is_corrupt(self):
+        with MiningFixture() as f, redirect_stderr(io.StringIO()):
+            f.enable()
+            self.assertEqual(f.run(), 0)
+            f.update_env(USDB_CHAIN_GCMODE="archive")
+            operation = mining.read_state(f.layout)
+            operation["plan"]["peer"] = None
+            mining.write_state(f.layout, operation)
+            with self.assertRaisesRegex(ValueError, "MINING_AUTHORIZATION_REQUIRED"):
+                mining.validate_start(f.layout)
 
     def test_explicit_genesis_start_allows_connected_peers_and_preserves_seeds(self):
         for seed in ("", SEED):

@@ -276,6 +276,7 @@ if args[0] == 'compose':
     if 'ps' in args:
         print('a' * 64)
     elif 'up' in args:
+        (state.parent / 'durability').write_text(os.environ['USDB_MINER_DURABLE_HEAD'])
         assert state.read_text() == 'exited', 'old writer is still running'
         assert '--no-deps' in args and '--force-recreate' in args
         assert args[-1] == 'usdb-chain'

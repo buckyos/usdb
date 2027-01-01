@@ -110,6 +110,18 @@ staged_tip_probe() {
   python3 "${script_dir}/node_bootstrap_schedule.py" "${rc}" <<<"${observation}"
 }
 
+# Never accept a caller-provided durability switch as an authorization.
+export USDB_MINER_DURABLE_HEAD=0
+validate_miner_start() {
+  if [[ "$(node_env_value USDB_NODE_ROLE)" == "miner" ]]; then
+    USDB_MINER_DURABLE_HEAD="$(python3 "${script_dir}/usdb_node.py" --node-env "${node_env}" mining validate-start --print-durable-head)"
+    if [[ ! "${USDB_MINER_DURABLE_HEAD}" =~ ^[01]$ ]]; then
+      echo "Missing validated first-node durability policy" >&2
+      return 1
+    fi
+  fi
+}
+
 wait_chain_tip() {
   if [[ "$(node_env_value USDB_BOOTSTRAP_SCHEDULE)" == "staged" ]]; then
     staged_tip_probe
@@ -440,9 +452,7 @@ case "${action}" in
       exit 1
     }
     validate_bundle --node-env "${node_env}" --require-runtime --require-bitcoin-runtime
-    if [[ "$(node_env_value USDB_NODE_ROLE)" == "miner" ]]; then
-      python3 "${script_dir}/usdb_node.py" --node-env "${node_env}" mining validate-start
-    fi
+    validate_miner_start
     wait_chain_tip
     check_readiness \
       "$(host_rpc_url BH_BIND_PORT 28010)" \
@@ -491,9 +501,7 @@ case "${action}" in
     require_node_env
     check_p2p_transport
     validate_bundle --node-env "${node_env}" --require-runtime --require-bitcoin-runtime
-    if [[ "$(node_env_value USDB_NODE_ROLE)" == "miner" ]]; then
-      python3 "${script_dir}/usdb_node.py" --node-env "${node_env}" mining validate-start
-    fi
+    validate_miner_start
     # Wait for the old writer to exit before Compose can create its replacement.
     python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-chain
     quiesce_runtime_services usdb-chain

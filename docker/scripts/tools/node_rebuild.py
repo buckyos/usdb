@@ -262,8 +262,29 @@ def check_mounts(path: Path):
     require(not any(m == path or path in m.parents for m in mounts()), f"Refusing a mount point or nested mount: {path}")
 
 
-def containers(*, timeout=lambda: 30) -> list[dict]:
-    ids = command(["docker", "ps", "-aq"], timeout=timeout()).split()
+def _restart_inventory(timeout) -> list[str]:
+    """Docker can retain an uninspectable, exited auto-remove helper after a crash.
+
+    Only the writer check during restart can omit anonymous, stopped non-project
+    rows. Rebuild, removal and identity changes require a complete inventory.
+    """
+    template = ('{{.ID}} {{.State}} {{json .Names}} {{json (.Label "com.docker.compose.project")}} '
+                '{{json (.Label "com.docker.compose.service")}}')
+    listing = command(["docker", "ps", "--all", "--no-trunc", "--format", template], timeout=timeout())
+    ids = []
+    seen = set()
+    for row in listing.splitlines():
+        identifier, _, detail = row.partition(" ")
+        require(re.fullmatch("[0-9a-f]{64}", identifier) and identifier not in seen and detail,
+                "Invalid Docker restart inventory")
+        seen.add(identifier)
+        if detail != 'exited "" "" ""':
+            ids.append(identifier)
+    return ids
+
+
+def containers(*, timeout=lambda: 30, restart_check=False) -> list[dict]:
+    ids = _restart_inventory(timeout) if restart_check else command(["docker", "ps", "-aq"], timeout=timeout()).split()
     if not ids:
         return []
     # Never capture Config.Env or authenticated command arguments.

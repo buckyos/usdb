@@ -1,0 +1,16 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "archive-founder-restart",
+  "type": "fixed",
+  "scopes": ["node-runtime", "deployment"],
+  "summary": "Enable synchronous publication for authorized first-node archive miners and handle stale Docker records after an interrupted boot",
+  "details": [
+    "Both chain startup paths derive the durability flag from the validated mining journal and effective archive mode. A running miner without its required flag reports configuration drift.",
+    "The restart writer check skips only exited, unnamed containers without Compose project or service labels. Project identity, writable mount checks and destructive operation checks remain mandatory."
+  ],
+  "operator_actions": [
+    "Upgrade the node kit and chain image together and recreate the chain through the managed node workflow. Preserve geth/usdb-local-head.json together with the chain database."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": []
+}
