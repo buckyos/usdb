@@ -52,6 +52,7 @@ NODE_KIT_FILES = (
     "docker/scripts/tools/node_resource_guard.py",
     "docker/scripts/tools/node_bootstrap_schedule.py",
     "docker/scripts/tools/node_resource_lifecycle.py",
+    "docker/scripts/tools/node_restart.py",
     "docker/scripts/tools/assumeutxo_bootstrap.py",
     "docker/scripts/tools/assumeutxo_deployment.py",
     "docker/scripts/tools/assumeutxo_node.py",

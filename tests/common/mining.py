@@ -250,7 +250,12 @@ class RuntimeHelperFixture:
         self.script = self.root / "docker/scripts/tools/run_testnet_runtime.sh"
         self.script.parent.mkdir(parents=True)
         shutil.copy2(source, self.script)
-        (self.script.parent / "validate_network_bundle.py").write_text("# Isolated bundle validation boundary.\n")
+        # Exercise the real admission guard in manual mode. Isolate only the
+        # bundle validator CLI, which requires a complete release.
+        shutil.copy2(source.with_name("node_resource_guard.py"), self.script.parent)
+        (self.script.parent / "validate_network_bundle.py").write_text(
+            "from pathlib import Path\ndef read_env(path):\n"
+            "    return dict(line.split('=', 1) for line in Path(path).read_text().splitlines())\n")
         self.bundle = self.root / "bundle"
         self.bundle.mkdir()
         self.node_env = self.root / "node.env"
@@ -285,6 +290,7 @@ elif args[0] != 'update':
 ''')
         docker.chmod(0o755)
         self.env = {**os.environ, "PATH": str(binary) + os.pathsep + os.environ.get("PATH", ""),
+                    "PYTHONPATH": str(source.parent),
                     "USDB_TESTNET_BUNDLE_DIR": str(self.bundle), "USDB_TESTNET_NODE_ENV": str(self.node_env),
                     "DOCKER_STATE": str(self.state), "DOCKER_CALLS": str(self.calls)}
         return self

@@ -776,18 +776,40 @@ def submit(layout: node.ReleaseLayout, *, address=None, threads=1, first_node=Fa
     return _submit_saved(layout, result)
 
 
+def _authorized_operation(layout, env, data_binding, phases):
+    operation = read_state(layout)
+    if (operation.get("phase") not in phases
+            or operation.get("target") != role_config(env)
+            or operation.get("binding") != data_binding
+            or operation.get("authorization_config") != authorization_config(env)
+            or (operation.get("phase") != "APPLIED" and operation.get("config_fingerprint") != fingerprint(env))):
+        raise ValueError("MINING_AUTHORIZATION_REQUIRED: use usdb-node mining enable before starting this miner configuration")
+    return operation
+
+
+def validate_restart(layout, env, data_binding):
+    """Offline prerequisite only. validate_start still checks the live upstream epoch."""
+    if env.get("USDB_NODE_ROLE", "full") == "miner":
+        operation = _authorized_operation(layout, env, data_binding, {"APPLIED"})
+        plan = operation.get("plan")
+        peer = plan.get("peer") if isinstance(plan, dict) else None
+        if not isinstance(peer, dict) or peer.get("mode") not in ("first-node", "join"):
+            raise ValueError("MINING_AUTHORIZATION_REQUIRED: missing peer authorization")
+        if peer["mode"] == "first-node":
+            record = operation.get("first_node") or {}
+            if (not isinstance(record, dict) or not isinstance(peer.get("record"), dict)
+                    or record.get("binding") != data_binding
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("node_id", "")))
+                    or record["node_id"] != peer.get("record", {}).get("node_id")):
+                raise ValueError("FIRST_NODE_BINDING_MISMATCH: review the original first-node authorization")
+
+
 def validate_start(layout: node.ReleaseLayout):
     """Gate every host-helper path that can create a configured miner."""
     env = node.read_env(layout.node_env)
     if env.get("USDB_NODE_ROLE", "full") != "miner":
         return
-    operation = read_state(layout)
-    if (operation.get("phase") not in {"STARTING", "APPLIED"}
-            or operation.get("target") != role_config(env)
-            or operation.get("binding") != binding(layout, env)
-            or operation.get("authorization_config") != authorization_config(env)
-            or (operation.get("phase") != "APPLIED" and operation.get("config_fingerprint") != fingerprint(env))):
-        raise ValueError("MINING_AUTHORIZATION_REQUIRED: use usdb-node mining enable before starting this miner configuration")
+    operation = _authorized_operation(layout, env, binding(layout, env), {"STARTING", "APPLIED"})
     node._validate_node_config(layout, require_runtime=True, require_bitcoin_runtime=True)
     node._validate_node_release_images(layout)
     fresh = upstream_candidate(layout, env["USDB_MINER_ADDRESS"],

@@ -7,7 +7,7 @@ x-bitcoin-logging: &bitcoin-logging
 services:
   btc-node:
     image: ${USDB_BITCOIN_IMAGE:?USDB_BITCOIN_IMAGE must reference a digest-pinned release image}
-    restart: unless-stopped
+    restart: "${USDB_CONTAINER_RESTART:-unless-stopped}"
     user: ${BTC_CONTAINER_UID:-1000}:${BTC_CONTAINER_GID:-1000}
     security_opt:
       - no-new-privileges:true

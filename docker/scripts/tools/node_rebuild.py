@@ -245,9 +245,9 @@ def check_move_filesystem(source: Path, destination: Path):
             "Relocate old_backup onto the BH filesystem (for node1: /data/old_backup), keeping its session.json and objects together")
 
 
-def command(args: list[str], *, accepted=(0,)) -> str:
+def command(args: list[str], *, accepted=(0,), timeout=30) -> str:
     """Keep captured command diagnostics out of logs; they can contain private config."""
-    result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     require(result.returncode in accepted, f"Inspection failed: {args[0]} {args[1]}; check it separately")
     return result.stdout
 
@@ -262,13 +262,19 @@ def check_mounts(path: Path):
     require(not any(m == path or path in m.parents for m in mounts()), f"Refusing a mount point or nested mount: {path}")
 
 
-def containers() -> list[dict]:
-    ids = command(["docker", "ps", "-aq"]).split()
+def containers(*, timeout=lambda: 30) -> list[dict]:
+    ids = command(["docker", "ps", "-aq"], timeout=timeout()).split()
     if not ids:
         return []
     # Never capture Config.Env or authenticated command arguments.
     template = '{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},"mounts":{{json .Mounts}},"labels":{{json .Config.Labels}}}'
-    return [json.loads(line) for line in command(["docker", "inspect", "--format", template, *ids]).splitlines()]
+    rows = [json.loads(line) for line in command(
+        ["docker", "inspect", "--format", template, *ids], timeout=timeout()).splitlines()]
+    require(len(rows) == len(ids) and all(isinstance(row, dict) and isinstance(row.get("id"), str)
+            and row["id"].startswith(identifier) and isinstance(row.get("state"), str)
+            and isinstance(row.get("mounts"), list) and isinstance(row.get("labels") or {}, dict)
+            for identifier, row in zip(ids, rows)), "Incomplete Docker container inventory")
+    return rows
 
 
 def check_stopped(plan: Plan, *, deleting: Path | None = None):

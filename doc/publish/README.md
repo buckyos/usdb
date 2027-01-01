@@ -28,6 +28,7 @@
 - [CodeQL 初始基线（2026-09-04）](./security-findings/codeql-baseline-2026-09-04.md)
 - [Bitcoin Core Release Image 与同步操作](./bitcoin-core-release-and-sync-operations.md)
 - [USDB testnet-v0 首节点发布与部署操作](./usdb-testnet-v0-first-node-operations.md)
+- [首节点异常退出后的区块持久性实验](./usdb-first-node-head-durability.md)
 - [USDB Release Node Kit 与简化部署](./usdb-release-node-kit-and-deployment.md)
 - [USDB Network 数据布局与 Release 兼容契约](./usdb-network-data-layout-and-release-compatibility.md)
 - [USDB 测试网节点角色与 CPU 挖矿方案](./usdb-testnet-node-roles-and-cpu-mining.md)

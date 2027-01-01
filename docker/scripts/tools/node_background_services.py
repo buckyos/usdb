@@ -166,7 +166,9 @@ def _plan(layout, node, context) -> list[dict]:
         legacy = expected.replace("Wants=network-online.target docker.service\n",
                                   f"Wants=network-online.target docker.service usdb-console-monitor-{layout.bundle_id}.service\n")
         current = _normalized(content) == _normalized(expected)
-        if not current and _normalized(content) != _normalized(legacy):
+        previous = [template.replace(" docker.service local-fs.target remote-fs.target\n", " docker.service\n")
+                    for template in (expected, legacy)]
+        if not current and _normalized(content) not in [_normalized(template) for template in (legacy, *previous)]:
             raise ValueError("unrecognized controller template")
     except (ValueError, KeyError) as error:
         raise _review(controller, "controller configuration does not match a supported generated template") from error

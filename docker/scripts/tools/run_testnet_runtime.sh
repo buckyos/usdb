@@ -66,6 +66,14 @@ if [[ -z "${action}" || "${action}" == "help" || "${action}" == "--help" || "${a
 fi
 shift || true
 
+# Keep the initial Compose create and subsequent policy repair consistent.
+# The managed controller owns dependency order, including after a daemon restart.
+if [[ "${USDB_CONTROLLER_MANAGED:-0}" == 1 ]]; then
+  export USDB_CONTAINER_RESTART=no
+else
+  export USDB_CONTAINER_RESTART=unless-stopped
+fi
+
 init_node_env() {
   if [[ -f "${node_env}" ]]; then
     echo "Node env already exists: ${node_env}" >&2
@@ -181,7 +189,7 @@ restore_runtime_restart_policy() {
   for service in "$@"; do
     container_id="$(compose ps --all --quiet "${service}")"
     if [[ -n "${container_id}" ]]; then
-      docker update --restart=unless-stopped "${container_id}" >/dev/null
+      docker update --restart="${USDB_CONTAINER_RESTART}" "${container_id}" >/dev/null
     fi
   done
 }

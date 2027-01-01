@@ -1,0 +1,18 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "node-restart-recovery",
+  "type": "fixed",
+  "scopes": ["node-runtime", "deployment", "bitcoin"],
+  "summary": "Recover verified native nodes after host reboot and handle page-sized memory drift",
+  "details": [
+    "Recognize a complete previous-boot shutdown or an interrupted group with matching private startup evidence. Refuse unknown, partial, OOM, conflicting or repeated recovery attempts and retain the original mining and upstream gates.",
+    "Native automatic v2 nodes with an installed controller use the controller for reboot ordering. Recreated long-running containers have Docker restart disabled. Standalone helpers retain their existing default.",
+    "Recalculate the OS reserve under small capacity drift only when the live plan fits and all service allocations, caches and external reservations are unchanged."
+  ],
+  "operator_actions": [
+    "Upgrade through a full down and up cycle, verify controller and monitor autostart with doctor, and check status and up --dry-run after a reboot. A previous healthy startup on this release is required for exit 255 recovery.",
+    "If automatic recovery is blocked, preserve logs, node.restart.json and Docker exit evidence for review before removing any stopped containers."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": []
+}

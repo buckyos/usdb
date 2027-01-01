@@ -91,6 +91,7 @@ from resource_policy import (  # noqa: E402
 from node_progress_timing import ProgressTiming, service_elapsed  # noqa: E402
 import node_bootstrap_schedule as bootstrap  # noqa: E402
 import node_observation  # noqa: E402
+import node_restart  # noqa: E402
 from node_resource_metrics import (  # noqa: E402
     SERIALIZE_RESERVE_SECS, capture_probes, remaining, trace_helper, trace_chain_rpc,
 )
@@ -287,7 +288,7 @@ def render_controller_unit(
     return f"""[Unit]
 Description=USDB bootstrap controller for {layout.bundle_id}
 Wants=network-online.target docker.service
-After=network-online.target docker.service
+After=network-online.target docker.service local-fs.target remote-fs.target
 StartLimitIntervalSec={CONTROLLER_START_LIMIT_INTERVAL_SECS}s
 StartLimitBurst={CONTROLLER_START_LIMIT_BURST}
 
@@ -463,6 +464,13 @@ def disable_controller_unit(layout: ReleaseLayout) -> None:
     import node_monitor
     for monitor_unit in node_monitor.installed_unit_paths(layout, sys.modules[__name__]):
         _privileged_command(["systemctl", "disable", monitor_unit.name])
+    try:
+        if layout.node_env.is_file() and node_restart.managed(read_env(layout.node_env)):
+            with node_operation_lock(layout, "controller-disable"):
+                node_restart.adopt_controller(layout, sys.modules[__name__])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ValueError("Systemd autostart is disabled. Docker policy could not be confirmed. "
+                         "Check existing node containers before rebooting.") from error
 
 
 def down_node(layout: ReleaseLayout, *, keep_bitcoin: bool) -> None:
@@ -474,6 +482,7 @@ def down_node(layout: ReleaseLayout, *, keep_bitcoin: bool) -> None:
     if controller_unit_path(layout).is_file():
         stop_controller_unit(layout)
     with node_operation_lock(layout, "down"):
+        node_restart.stopping(layout, sys.modules[__name__])
         run_helper(layout, "run_testnet_runtime.sh", ["down"])
         if not keep_bitcoin:
             run_helper(layout, "run_testnet_bitcoin.sh", ["down"])
@@ -2448,6 +2457,11 @@ def _helper_environment(
     environment = os.environ.copy()
     environment["USDB_TESTNET_BUNDLE_DIR"] = str(layout.bundle_dir)
     environment["USDB_TESTNET_NODE_ENV"] = str(layout.node_env)
+    environment["USDB_CONTROLLER_MANAGED"] = "0"
+    if controller_unit_path(layout).is_file() and layout.node_env.is_file():
+        config = read_env(layout.node_env)
+        if node_restart.managed(config):
+            environment["USDB_CONTROLLER_MANAGED"] = "1"
     environment["USDB_TESTNET_PROJECT_NAME"] = layout.bundle_id
     environment["USDB_TESTNET_BITCOIN_PROJECT_NAME"] = f"{layout.bundle_id}-bitcoin"
     if sync_timeout_secs is not None:
@@ -2868,9 +2882,15 @@ def _inspect_resource_containers(ids: list[str]) -> dict[str, dict[str, Any]]:
         values = dict(value.split("=", 1) for value in environment if "=" in value)
         containers[service] = {
             "state": item["State"]["Status"],
+            "container_id": item.get("Id"),
+            "compose_project": item["Config"]["Labels"].get("com.docker.compose.project"),
+            "restart_policy": (item["HostConfig"].get("RestartPolicy") or {}).get("Name"),
+            "container_error": item["State"].get("Error"),
+            "health": (item["State"].get("Health") or {}).get("Status", ""),
             "exit_code": item["State"]["ExitCode"],
             "oom_killed": item["State"].get("OOMKilled"),
             "started_at": item["State"].get("StartedAt"),
+            "finished_at": item["State"].get("FinishedAt"),
             "memory": item["HostConfig"]["Memory"],
             "swap": item["HostConfig"].get("MemorySwap"),
             "image": item["Config"]["Image"],
@@ -4063,6 +4083,8 @@ def _collect_compose_services(
             raise ValueError("Docker Compose service state could not be read")
         for item in _parse_compose_ps(result.stdout or ""):
             service, status = _normalize_compose_service(item)
+            if service in services:
+                raise ValueError("duplicate Compose service in node inventory")
             services[service] = status
             # Compose can report Created/ExitCode=0 after an OCI exec failure.
             # Startup diagnostics inspect stopped/starting containers; the progress
@@ -4071,7 +4093,7 @@ def _collect_compose_services(
             if (include_started_at and isinstance(identifier, str)
                     and re.fullmatch(r"[0-9a-f]{12,64}", identifier)):
                 timing_ids[identifier] = service
-                status.update(container_id=identifier, details_available=False)
+                status.update(container_id=identifier, details_available=False, container_error="")
             if status["state"] in {"created", "exited", "dead", "restarting"} and identifier:
                 if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{12,64}", identifier):
                     raise ValueError("Docker Compose returned an invalid container ID")
@@ -4086,13 +4108,17 @@ def _collect_compose_services(
             states = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             if len(states) != len(inspect_ids):
                 raise ValueError("Docker inspect returned an incomplete container state observation")
-            for service, state in zip(inspect_ids.values(), states):
+            for (identifier, service), state in zip(inspect_ids.items(), states):
                 if not isinstance(state, dict) or not isinstance(state.get("Status"), str):
                     raise ValueError("Docker inspect returned an invalid container state")
                 services[service].update(
                     state=state["Status"].lower(),
                     exit_code=state.get("ExitCode"),
-                    container_error=state.get("Error") or "",
+                    container_error=state.get("Error"),
+                    container_id=identifier,
+                    oom_killed=state.get("OOMKilled"),
+                    started_at=state.get("StartedAt"),
+                    finished_at=state.get("FinishedAt"),
                 )
         except subprocess.CalledProcessError as error:
             raise ValueError("Docker container startup state could not be read") from error
@@ -4113,6 +4139,12 @@ def _collect_compose_services(
                 for service, observation in zip(timing_ids.values(), observations):
                     if isinstance(observation, dict):
                         evidence = node_observation.runtime(observation)
+                        if service in inspect_ids.values():
+                            # Do not splice observations from two process generations.
+                            previous = node_observation.runtime(services[service])
+                            if any(previous[k] != evidence[k] for k in ("started_at", "finished_at", "oom_killed")):
+                                services[service]["container_error"] = "Docker state changed during inspection"
+                                continue
                         services[service].update({key: evidence[key] for key in
                             ("started_at", "finished_at", "restart_count", "oom_killed")})
                         services[service]["memory_limit_bytes"] = node_observation.quantity(observation.get("memory_limit_bytes"))
@@ -4151,6 +4183,16 @@ def _runtime_lifecycle_status(layout: ReleaseLayout, *, native_results=None) -> 
         if name in services
         and services[name]["state"] in problem_states
     ]
+    if (native_results is not None and len(failed_processes) == len(CORE_RUNTIME_SERVICES)
+            and all(services[name]["state"] == "exited" for name in CORE_RUNTIME_SERVICES)):
+        try:
+            evidence, _ = node_restart.inspect(layout, sys.modules[__name__], services)
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            return dict(state="degraded", services=services, restart_blocked=True,
+                        summary=f"Stopped node requires review before restart: {error}")
+        detail = ("orderly shutdown" if evidence["kind"] == "clean_shutdown" else "interrupted host")
+        return dict(state="stopped", services=services, restart=evidence,
+                    summary=f"Verified {detail} on a previous boot. Resume through normal startup checks.")
     if native_results is not None and "balance-history" in failed_processes:
         # Only a clean, cooperative interruption before publication is resumable.
         # Still run normal startup, resource, identity and readiness checks on up.
@@ -5764,6 +5806,10 @@ def collect_node_status(layout: ReleaseLayout, *, include_progress=False) -> dic
     results = {} if include_progress else None
     report = _collect_node_status(layout, results=results)
     node_observation.attach(report, layout, sys.modules[__name__])
+    if (report["checks"].get("runtime", {}).get("restart")
+            and report["observations"]["incidents"]["status"] != "available"):
+        _finish_node_status(report, "BLOCKED", additional_guidance=(
+            "Cannot verify durable incident records. Inspect node storage before restart.",))
     if report["observations"]["incidents"]["events"]:
         resources = report["checks"].get("resources", {})
         if resources.pop("recovery", None):
@@ -5905,6 +5951,9 @@ def _collect_node_status(layout: ReleaseLayout, *, results=None) -> dict[str, An
             resource_pending = bool(resource_state.get("pending") or resource_state.get("recover_services"))
             checks["resources"] = {"state": "transitioning" if resource_pending else env["USDB_RESOURCE_PHASE"],
                                    "summary": f"automatic resource phase={env['USDB_RESOURCE_PHASE']}"}
+            recorded = int(env["USDB_RESOURCE_HOST_MEMORY_BYTES"])
+            if recorded != memory:
+                checks["resources"].update(recorded_bytes=recorded, current_bytes=memory)
         except (OSError, ValueError) as error:
             checks["resources"] = {"state": "invalid", "summary": str(error)}
             return _finish_node_status(report, "BLOCKED")
@@ -5921,6 +5970,9 @@ def _collect_node_status(layout: ReleaseLayout, *, results=None) -> dict[str, An
             ),
         )
     checks["runtime"] = runtime
+    if runtime.get("restart_blocked") or (runtime.get("restart") and identity_pending):
+        return _finish_node_status(report, "BLOCKED", additional_guidance=(
+            identity_pending or runtime["summary"], "Preserve the exit evidence and review logs before manual recovery."))
     import usdb_peers
     if usdb_peers.pending(layout):
         operation = usdb_peers.read_state(layout)
@@ -6145,7 +6197,10 @@ def up_node(
         return result, 0
     if completed_outcome := _startup_completed_outcome(initial):
         with node_operation_lock(layout, "up"):
+            node_restart.adopt_controller(layout, sys.modules[__name__])
             _start_optional_ord(layout, output_to_stderr=json_output)
+            services = initial.get("checks", {}).get("runtime", {}).get("services")
+            node_restart.remember(layout, sys.modules[__name__], services)
         result["outcome"] = completed_outcome
         return result, 0
     if action is None:
@@ -6163,6 +6218,8 @@ def up_node(
         with output_context:
             for _transition in range(MAX_UP_TRANSITIONS):
                 if completed_outcome := _startup_completed_outcome(report):
+                    services = report.get("checks", {}).get("runtime", {}).get("services")
+                    node_restart.remember(layout, sys.modules[__name__], services)
                     result["outcome"] = completed_outcome
                     result["completed_actions"] = completed
                     result["status"] = report
@@ -6206,6 +6263,7 @@ def up_node(
                     }
                     if progress_monitor.enabled:
                         startup_options["progress_monitor"] = progress_monitor
+                    node_restart.begin(layout, sys.modules[__name__], report.get("checks", {}).get("runtime", {}))
                     start_node(layout, **startup_options)
                 else:
                     raise AssertionError(f"unsupported internal up action: {action}")

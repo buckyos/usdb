@@ -18,6 +18,15 @@ from common.background_services import BackgroundServicesFixture
 
 
 class BackgroundServicesTests(unittest.TestCase):
+    def test_mount_order_upgrade_preserves_disabled_controller(self):
+        with BackgroundServicesFixture() as f:
+            template = f.unit.read_text()
+            f.unit.write_text(template.replace(" docker.service local-fs.target remote-fs.target\n", " docker.service\n"))
+            f.states[f.unit.name].update(UnitFileState="disabled")
+            self.assertEqual(NODE.ensure_background_services(f.layout)["controller_autostart"], "disabled")
+            self.assertEqual(f.unit.read_text(), template)
+            self.assertNotIn(["systemctl", "enable", f.unit.name], f.commands)
+
     def test_down_and_disable_cover_current_and_legacy_observers_in_either_order(self):
         import control_plane_monitor as console
         for installed in ("current", "legacy", "both"):

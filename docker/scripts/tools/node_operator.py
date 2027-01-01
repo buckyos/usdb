@@ -120,7 +120,7 @@ def templates(home, release):
 
 
 def changes(directory, expected):
-    """Only the release stamp of an existing managed monitor may change."""
+    """Only migrate a known mount ordering change or a managed monitor release stamp."""
     updates = {}
     for name, content in expected.items():
         path = directory / name
@@ -131,7 +131,10 @@ def changes(directory, expected):
             if content == previous:
                 continue
             stamp = rf'(?m)^Environment="USDB_NODE_MONITOR_RELEASE={BUNDLE}-r[0-9]+"$'
-            if not name.startswith("usdb-node-monitor-") or re.sub(stamp, "", content) != re.sub(stamp, "", previous):
+            old_bootstrap = (name.startswith("usdb-node-bootstrap-") and
+                             previous == content.replace(" docker.service local-fs.target remote-fs.target\n", " docker.service\n"))
+            if not old_bootstrap and (not name.startswith("usdb-node-monitor-") or
+                                      re.sub(stamp, "", content) != re.sub(stamp, "", previous)):
                 raise ValueError(f"Refusing to replace customized service {path}")
         updates[path] = content
     return updates

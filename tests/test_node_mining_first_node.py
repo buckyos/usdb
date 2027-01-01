@@ -20,6 +20,20 @@ class Interrupted(BaseException):
 
 
 class FirstNodeTests(unittest.TestCase):
+    def test_offline_restart_rechecks_founder_authorization_without_rpc(self):
+        with MiningFixture() as f, redirect_stderr(io.StringIO()):
+            f.enable()
+            self.assertEqual(f.run(), 0)
+            env = node.read_env(f.layout.node_env)
+            binding = mining.binding(f.layout, env)
+            with mock.patch.object(mining, "upstream_candidate", side_effect=AssertionError):
+                mining.validate_restart(f.layout, env, binding)
+                operation = mining.read_state(f.layout)
+                operation["first_node"]["node_id"] = "cc"*32
+                mining.write_state(f.layout, operation)
+                with self.assertRaisesRegex(ValueError, "FIRST_NODE_BINDING_MISMATCH"):
+                    mining.validate_restart(f.layout, env, binding)
+
     def test_explicit_genesis_start_allows_connected_peers_and_preserves_seeds(self):
         for seed in ("", SEED):
             for count in (0, 1, 2):

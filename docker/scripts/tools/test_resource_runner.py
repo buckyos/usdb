@@ -65,7 +65,7 @@ state_path.write_text(json.dumps(states))
 
 
 class ResourceRunnerTests(unittest.TestCase):
-    def run_quiesce(self, states, fail_update=False, action="quiesce-data", fail_job="", arguments=()):
+    def run_quiesce(self, states, fail_update=False, action="quiesce-data", fail_job="", arguments=(), managed=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "node.env").write_text("USDB_RESOURCE_MODE=auto\n")
@@ -84,6 +84,7 @@ class ResourceRunnerTests(unittest.TestCase):
             python.write_text("#!/bin/sh\nexit 0\n")
             python.chmod(0o755)
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                   "USDB_CONTROLLER_MANAGED": str(int(managed)),
                    "USDB_TESTNET_BUNDLE_DIR": str(root), "USDB_TESTNET_NODE_ENV": str(root / "node.env"),
                    "RESOURCE_TEST_STATE": str(state_path), "RESOURCE_TEST_CALLS": str(calls),
                    "RESOURCE_TEST_FAIL_UPDATE": "1" if fail_update else "0",
@@ -132,6 +133,12 @@ class ResourceRunnerTests(unittest.TestCase):
                          ["usdb-chain-init", "paired-checkpoint-recovery"])
         for name in ("usdb-chain", "usdb-control-plane"):
             self.assertEqual(states[name], {"state": "running", "restart": "unless-stopped"})
+
+    def test_controller_rebuild_keeps_docker_autostart_disabled(self):
+        result, states, _ = self.run_quiesce({}, action="up-chain", managed=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("usdb-chain", "usdb-control-plane"):
+            self.assertEqual(states[name], {"state": "running", "restart": "no"})
 
     def test_failed_checkpoint_gate_never_starts_chain(self):
         result, states, _ = self.run_quiesce({}, action="up-chain", fail_job="paired-checkpoint-recovery")

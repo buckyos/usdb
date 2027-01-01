@@ -313,7 +313,7 @@ class TestnetBitcoinReleaseTests(unittest.TestCase):
         self.assertIn("docker kill --signal=SIGTERM", content)
         self.assertIn("force_kill=disabled", content)
         self.assertIn(
-            'docker update --restart=unless-stopped "${container_id}" >/dev/null',
+            'docker update --restart="${USDB_CONTAINER_RESTART}" "${container_id}" >/dev/null',
             content,
         )
         self.assertIn("Bitcoin Core shutdown in progress", content)

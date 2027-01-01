@@ -24,6 +24,18 @@ RELEASE = BUNDLE + "-r2"
 
 
 class OperatorTests(unittest.TestCase):
+    def test_only_known_bootstrap_ordering_change_is_migrated(self):
+        name = node.controller_unit_name(SimpleNamespace(bundle_id=BUNDLE))
+        new = operator.templates(self.home, RELEASE)[name]
+        old = new.replace(" docker.service local-fs.target remote-fs.target\n", " docker.service\n")
+        self.assertNotEqual(old, new)
+        path = self.units / name
+        path.write_text(old)
+        self.assertEqual(operator.changes(self.units, {name: new}), {path: new})
+        path.write_text(old.replace("Restart=on-failure", "Restart=no"))
+        with self.assertRaisesRegex(ValueError, "customized"):
+            operator.changes(self.units, {name: new})
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

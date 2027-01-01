@@ -6,7 +6,7 @@ x-runtime-logging: &runtime-logging
 
 x-usdb-service-defaults: &usdb-service-defaults
   image: ${USDB_SERVICES_IMAGE:?USDB_SERVICES_IMAGE must reference a versioned release image}
-  restart: unless-stopped
+  restart: "${USDB_CONTAINER_RESTART:-unless-stopped}"
   security_opt:
     - no-new-privileges:true
   logging: *runtime-logging
@@ -207,7 +207,7 @@ services:
 
   usdb-chain:
     image: ${USDB_CHAIN_IMAGE:?USDB_CHAIN_IMAGE must reference a versioned release image}
-    restart: unless-stopped
+    restart: "${USDB_CONTAINER_RESTART:-unless-stopped}"
     entrypoint: ["/opt/usdb/scripts/usdb_runtime_node.sh"]
     security_opt:
       - no-new-privileges:true

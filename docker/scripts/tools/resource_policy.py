@@ -691,6 +691,15 @@ def validate_resource_environment(env: dict[str, str], host_memory: int | None =
         for candidate in resource_phases(env):
             plan = build_resource_plan(memory, candidate, env)
             if host_memory is not None and plan.total_bytes > host_memory:
+                # A page of MemTotal drift can change a percentage-based OS
+                # reserve even when every allocation is identical. Recalculate
+                # the reserve, never subtract a tolerance from the budget or
+                # rewrite the persisted plan (which may be journalled).
+                if runtime_policy(env) and same_host_memory_capacity(memory, host_memory):
+                    live = build_resource_plan(host_memory, candidate, env)
+                    if (live.total_bytes <= host_memory
+                            and replace(plan, host_memory_bytes=host_memory, reserve_bytes=live.reserve_bytes) == live):
+                        continue
                 raise ValueError(f"automatic resource plan for {candidate} including system/external reserves "
                                  f"exceeds effective host memory: {plan.total_bytes} > {host_memory}; "
                                  "stop the node and recalculate its resource policy")

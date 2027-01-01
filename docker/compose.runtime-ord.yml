@@ -3,7 +3,7 @@ services:
   ord-server:
     image: ${USDB_SERVICES_IMAGE:?USDB_SERVICES_IMAGE is required}
     entrypoint: ["python3", "/opt/usdb/docker/scripts/tools/ord_runtime.py"]
-    restart: unless-stopped
+    restart: "${USDB_CONTAINER_RESTART:-unless-stopped}"
     user: ${BTC_CONTAINER_UID:-1000}:${BTC_CONTAINER_GID:-1000}
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]

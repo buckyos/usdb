@@ -220,6 +220,14 @@ def _prepare_for_up_locked(layout, node):
             print("RESOURCE_REBUDGETED: Core catch-up receives unused runtime capacity", file=sys.stderr)
             return True
         return False
+    # Stopped Compose containers still carry evidence. Never replace the
+    # configuration or clear an old journal before a blocked reboot is reviewed.
+    if (env.get("SNAPSHOT_MODE") == "assumeutxo" and runtime_policy(env)
+            and any(row.get("container_id") for row in observed.values())
+            and any(name in observed for name in node.CORE_RUNTIME_SERVICES)):
+        import node_restart
+        if not node_restart.can_rebudget(layout, node, observed):
+            return False  # Normal status will report the exact blocker.
     desired = desired or resume_plan(env, memory)
     original = layout.node_env.read_text(encoding="utf-8")
     node._atomic_write_private(layout.node_env, node.upsert_env(original, desired))
@@ -411,8 +419,10 @@ def run(layout, node, *, interval=15, sleep=time.sleep):
     """Continue after foreground startup, releasing the operation lock between polls."""
     import usdb_mining
     import usdb_peers
+    import node_restart
     stability = Stability()
     last_error = None
+    armed_identity = None
     while True:
         if not layout.node_env.is_file():
             return 0
@@ -426,6 +436,17 @@ def run(layout, node, *, interval=15, sleep=time.sleep):
             sample = observations(layout, node)
             if not (state.get("pending") or state.get("recover_services")) and not any(item["state"] in ACTIVE for item in sample["containers"].values()):
                 return 0
+            # Phase changes, peer edits and mining operations can replace
+            # containers after up. Record the new starts once, under the lock.
+            if (sample.get("known") and sample.get("identity") and sample["identity"] != armed_identity
+                    and env.get("SNAPSHOT_MODE") == "assumeutxo"
+                    and sample["containers"].get("usdb-chain", {}).get("container_id")
+                    and not state.get("pending") and not state.get("recover_services")):
+                with node.node_operation_lock(layout, "resources"):
+                    if node.read_env(layout.node_env) != env:
+                        continue
+                    if node_restart.remember(layout, node, sample["containers"]):
+                        armed_identity = sample["identity"]
             target = state.get("phase") if state.get("pending") else stability.target(
                 env["USDB_RESOURCE_PHASE"], sample, time.monotonic(), env.get("USDB_RESOURCE_RUNTIME_BUDGET", "bootstrap"))
             if target or state.get("recover_services"):

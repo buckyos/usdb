@@ -22,6 +22,25 @@ from common.runtime_resources import RuntimeResources
 
 
 class RuntimeBudgetTests(unittest.TestCase):
+    def test_vm_reboot_one_page_smaller_can_rebase_only_the_system_reserve(self):
+        settings = dict(USDB_RESOURCE_POLICY_VERSION="2", SNAPSHOT_MODE="assumeutxo",
+                        USDB_STORAGE_PROFILE="balanced", USDB_RESOURCE_MEMORY_PERCENT="85",
+                        USDB_MINTING_ENABLED="0", USDB_ORD_RESOURCE_POLICY="adaptive-v2",
+                        USDB_RESOURCE_RUNTIME_BUDGET="bootstrap", USDB_BTC_STEADY_MEMORY_CAP="16g",
+                        USDB_ORD_MEMORY_CAP="32g")
+        recorded, observed = 42054799360, 42054795264
+        plan = policy.build_resource_plan(recorded, "catchup", settings)
+        env = {**settings, **plan.environment()}
+        before = env.copy()
+        self.assertGreater(plan.total_bytes, observed)
+        policy.validate_resource_environment(env, observed)
+        self.assertEqual(env, before)
+        for phase in policy.resource_phases(env):
+            live = policy.build_resource_plan(observed, phase, env)
+            self.assertLessEqual(live.total_bytes, observed)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            policy.validate_resource_environment({**env, "BH_MEMORY_LIMIT": str(int(env["BH_MEMORY_LIMIT"]) + policy.MIB)}, observed)
+
     def test_accounting_drift_never_relaxes_minimum_capacity_or_total_budget(self):
         settings = dict(USDB_RESOURCE_POLICY_VERSION="2", SNAPSHOT_MODE="assumeutxo", USDB_STORAGE_PROFILE="slow-disk",
                         USDB_RESOURCE_MEMORY_PERCENT="90", USDB_MINTING_ENABLED="1", USDB_ORD_RESOURCE_POLICY="adaptive-v2",

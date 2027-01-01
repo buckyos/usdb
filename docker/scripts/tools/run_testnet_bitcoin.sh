@@ -52,6 +52,14 @@ if [[ -z "${action}" || "${action}" == "help" || "${action}" == "--help" || "${a
 fi
 shift || true
 
+# Keep the initial Compose create and subsequent policy repair consistent.
+# The managed controller owns dependency order, including after a daemon restart.
+if [[ "${USDB_CONTROLLER_MANAGED:-0}" == 1 ]]; then
+  export USDB_CONTAINER_RESTART=no
+else
+  export USDB_CONTAINER_RESTART=unless-stopped
+fi
+
 require_node_env() {
   if [[ ! -f "${node_env}" ]]; then
     echo "Missing node env: ${node_env}" >&2
@@ -196,7 +204,7 @@ stop_bitcoin() {
         if ! docker kill --signal=SIGTERM "${container_id}" >/dev/null; then
           printf '[%s] [usdb-node] ERROR: failed to signal Bitcoin Core; preserving the running container for diagnosis\n' \
             "$(timestamp_utc)" >&2
-          docker update --restart=unless-stopped "${container_id}" >/dev/null 2>&1 || true
+          docker update --restart="${USDB_CONTAINER_RESTART}" "${container_id}" >/dev/null 2>&1 || true
           return 1
         fi
       fi
@@ -297,7 +305,7 @@ start_bitcoin() {
     exit 1
   fi
   # This also repairs restart=no left by an interrupted managed shutdown.
-  docker update --restart=unless-stopped "${container_id}" >/dev/null
+  docker update --restart="${USDB_CONTAINER_RESTART}" "${container_id}" >/dev/null
 }
 
 wait_data_start() {
