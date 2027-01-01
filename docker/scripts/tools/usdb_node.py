@@ -960,6 +960,10 @@ def _resource_policy_updates(mode: str, caps: dict[str, str]) -> dict[str, str]:
         if not caps.get("USDB_DATA_ROOT"):
             raise ValueError("automatic disk selection requires a configured data root")
         caps["USDB_STORAGE_PROFILE"] = storage_hint(Path(caps["USDB_DATA_ROOT"]))["recommended_profile"]
+    if caps.get("USDB_BOOTSTRAP_SCHEDULE", "auto") != "auto" and mode != "auto":
+        raise ValueError("staged bootstrap requires automatic resource management")
+    if caps.get("USDB_BOOTSTRAP_SCHEDULE") == "staged":
+        caps.setdefault("USDB_STORAGE_PROFILE", "balanced")
     settings = {**resource_cap_defaults(caps), **caps, "USDB_RESOURCE_MODE": mode}
     if mode == "manual":
         settings["USDB_ORD_RESOURCE_POLICY"] = "fixed"
@@ -1076,7 +1080,7 @@ def set_resource_policy(layout: ReleaseLayout, mode: str, caps: dict[str, str]) 
         selected["USDB_STORAGE_PROFILE"] = storage_hint(Path(env["USDB_DATA_ROOT"]))["recommended_profile"]
         caps = {**caps, "USDB_STORAGE_PROFILE": selected["USDB_STORAGE_PROFILE"]}
     settings = _resource_cap_settings(env, selected)
-    updates = _resource_policy_updates(mode, {**{key: env[key] for key in POLICY_KEYS if key in env},
+    updates = _resource_policy_updates(mode, {**{key: env[key] for key in (*POLICY_KEYS, "USDB_BOOTSTRAP_SCHEDULE") if key in env},
         **settings, **caps, "USDB_DATA_ROOT": env["USDB_DATA_ROOT"],
         **{key: env[key] for key in ("USDB_RESOURCE_MODE", "USDB_RESOURCE_PHASE", POLICY_VERSION_KEY,
                                    "USDB_RESOURCE_RUNTIME_BUDGET") if key in env},
@@ -1171,7 +1175,7 @@ def print_bootstrap_preview(layout: ReleaseLayout, args: argparse.Namespace) -> 
     print(f"Fresh bootstrap preview only: {schedule.name}, {memory / 1e9:.2f} GB "
           f"(actual host: {host / 1e9:.2f} GB), {plans[0].storage_profile}, {plans[0].memory_percent}%")
     if report["experimental"]:
-        print("Experimental budget only. Fresh deployment still requires 32 GB. No configuration changed.")
+        print("Experimental budget only. Opt in with setup --bootstrap-schedule staged. No configuration changed.")
     print("Data handoff: verified snapshot and completed preparation" +
           (f", foreground tip stable for {schedule.tip_stable_seconds}s" if schedule.tip_stable_seconds else ""))
     for item in phases:
@@ -1230,6 +1234,7 @@ def print_resource_plan(layout: ReleaseLayout, *, json_output: bool) -> None:
               "memory_percent": env.get("USDB_RESOURCE_MEMORY_PERCENT"),
               "configured_host_memory_bytes": env.get("USDB_RESOURCE_HOST_MEMORY_BYTES"),
               "configured_phase": env.get("USDB_RESOURCE_PHASE"),
+              "bootstrap_schedule": env.get("USDB_BOOTSTRAP_SCHEDULE", "auto"),
               "caps": {key: env.get(key, value) for key, value in resource_cap_defaults(env).items()},
               "phases": plans}
     if recovery:
@@ -1242,7 +1247,9 @@ def print_resource_plan(layout: ReleaseLayout, *, json_output: bool) -> None:
             print(lifecycle.recovery_summary(recovery))
         if runtime_policy(env):
             print(f"Policy v2: phase={report['configured_phase']}; runtime budget={report['runtime_budget']}. "
-                  "Fresh bootstrap requires 32 GB; resumed catchup/steady requires at least 16 GB.")
+                  f"Schedule={report['bootstrap_schedule']}. Fresh bootstrap requires "
+                  f"{bootstrap.SCHEDULES[report['bootstrap_schedule']].minimum_bytes // 10**9} GB; "
+                  "resumed catchup/steady requires at least 16 GB.")
         print(f"Storage profile: {report['storage_profile']}; node memory percentage: {report['memory_percent'] or 'legacy formula'}")
         print("Budgets use effective host/cgroup RAM minus external reserve, not fluctuating MemAvailable.")
         if plans:
@@ -1254,9 +1261,10 @@ def print_resource_plan(layout: ReleaseLayout, *, json_output: bool) -> None:
                 label += "/" + item["runtime_budget"]
             ord_summary = (f"Ord={_human_bytes(limits['ORD_MEMORY_LIMIT'])} "
                            f"(cache={_human_bytes(item['ord_cache_bytes'])}), " if "ORD_MEMORY_LIMIT" in limits else "")
+            bh_summary = "" if item["phase"] == "bitcoin" else f"balance-history={_human_bytes(limits['BH_MEMORY_LIMIT'])}, "
             print(f"{label:<10} Bitcoin={_human_bytes(limits['BTC_MEMORY_LIMIT'])} "
                   f"(dbcache={_human_bytes(item['dbcache_mib'] * 1024**2)}), "
-                  f"balance-history={_human_bytes(limits['BH_MEMORY_LIMIT'])}, "
+                  f"{bh_summary}"
                   f"{ord_summary}"
                   f"external-services={_human_bytes(item['external_services_bytes'])}, "
                   f"system reserve={_human_bytes(item['system_reserve_bytes'])}, "
@@ -1463,7 +1471,11 @@ def configure_node(
     native = layout.snapshot.get("contract") if layout.snapshot.get("status") == "native" else None
     if native is not None and select_snapshot:
         raise ValueError("Native releases cannot select a legacy database snapshot")
-    resource_updates = _resource_policy_updates(resource_management, {**(resource_caps or {}), "USDB_DATA_ROOT": str(data_root.expanduser().resolve()), "USDB_MINTING_ENABLED": str(int(minting)), **({"SNAPSHOT_MODE": "assumeutxo"} if native else {})})
+    if (resource_caps or {}).get("USDB_BOOTSTRAP_SCHEDULE") == "staged" and explorer_queries:
+        raise ValueError("staged bootstrap cannot enable archive or tracing")
+    resource_updates = _resource_policy_updates(resource_management, {
+        **(resource_caps or {}), "USDB_DATA_ROOT": str(data_root.expanduser().resolve()),
+        "USDB_MINTING_ENABLED": str(int(minting)), **({"SNAPSHOT_MODE": "assumeutxo"} if native else {})})
     query_updates = {"USDB_CHAIN_GCMODE": "archive" if explorer_queries else "full",
                      "USDB_CHAIN_TRACING": "1" if explorer_queries else "0"}
     import usdb_minting
@@ -1773,6 +1785,8 @@ def setup_node(
                              "memory_swap_limit": managed["BTC_MEMORY_SWAP_LIMIT"],
                              "dbcache_mb": managed["BTC_DBCACHE_MB"]}
         print(f"Automatic whole-node resources: {managed.get('USDB_STORAGE_PROFILE', 'legacy')}; bitcoin -> overlap -> catchup -> steady.", file=output)
+        if managed.get("USDB_BOOTSTRAP_SCHEDULE") == "staged":
+            print("Experimental staged bootstrap: full state, no minting or tracing, 60s stable Core tip required.", file=output)
         print(f"Balance-history memory cap: {managed['USDB_BH_MEMORY_CAP']}", file=output)
     print("Bitcoin resource profile:", file=output)
     print(f"  Selected: {bitcoin_profile}", file=output)
@@ -2457,6 +2471,7 @@ def run_helper(
     quiet_progress: bool = False,
     command_timeout_secs: float | None = None,
     on_output: Any = None,
+    staged_core: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     path = layout.kit_root / "docker/scripts/tools" / helper
     if not path.is_file():
@@ -2474,6 +2489,9 @@ def run_helper(
         "text": True,
         "capture_output": capture_output,
     }
+    options["env"].pop("USDB_STAGED_CORE_STARTED_AT", None)
+    if staged_core:
+        options["env"]["USDB_STAGED_CORE_STARTED_AT"] = staged_core
     if output_to_stderr:
         options["stdout"] = sys.stderr
     if command_timeout_secs is not None:
@@ -4133,6 +4151,18 @@ def _runtime_lifecycle_status(layout: ReleaseLayout, *, native_results=None) -> 
         if name in services
         and services[name]["state"] in problem_states
     ]
+    if native_results is not None and "balance-history" in failed_processes:
+        # Only a clean, cooperative interruption before publication is resumable.
+        # Still run normal startup, resource, identity and readiness checks on up.
+        from assumeutxo_node import interrupted_bootstrap, read_progress
+        root = read_env(layout.node_env).get("BH_DATA_HOST_DIR")
+        if (root and not services.get("usdb-chain") and set(failed_processes) <= {"balance-history", "usdb-indexer"}
+                and interrupted_bootstrap(services["balance-history"], read_progress(Path(root) / "bootstrap-progress.json"))
+                and all(services[s].get("state") == "exited" and services[s].get("exit_code") == 0
+                        and services[s].get("oom_killed") is False and not services[s].get("container_error")
+                        for s in failed_processes)):
+            return {"state": "starting", "summary": "Native bootstrap interrupted; resume the retained checkpoint with up",
+                    "services": services}
     if failed_processes:
         return {
             "state": "degraded",
@@ -4977,6 +5007,7 @@ def _resource_progress(layout, env, services, components) -> tuple[dict[str, Any
             services = services or {}
             validate_resource_environment(env, memory)
             resources["phase"] = env["USDB_RESOURCE_PHASE"]
+            resources["bootstrap_schedule"] = env.get("USDB_BOOTSTRAP_SCHEDULE", "auto")
             resources["policy_version"] = env.get(POLICY_VERSION_KEY, "1")
             resources["runtime_budget"] = env.get("USDB_RESOURCE_RUNTIME_BUDGET")
             resources["storage_profile"] = env.get("USDB_STORAGE_PROFILE", "legacy")
@@ -6362,6 +6393,8 @@ def print_up_result(result: dict[str, Any], *, json_output: bool) -> None:
 
 
 def _add_resource_cap_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--bootstrap-schedule", dest="USDB_BOOTSTRAP_SCHEDULE", choices=tuple(bootstrap.SCHEDULES),
+                        help="auto (default, 32 GB) or experimental staged (24 GB net, native full node only)")
     parser.add_argument("--storage-profile", dest="USDB_STORAGE_PROFILE", choices=("auto", *STORAGE_PROFILES),
                         help="whole-node disk policy; auto resolves the data disk hint at configuration time")
     parser.add_argument("--memory-percent", dest="USDB_RESOURCE_MEMORY_PERCENT", choices=tuple(str(n) for n in range(80, 91)),
@@ -6382,7 +6415,7 @@ def _add_resource_cap_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _resource_caps_from_args(args: argparse.Namespace) -> dict[str, str]:
-    result = {key: getattr(args, key) for key in (*CAP_DEFAULTS, *POLICY_KEYS) if getattr(args, key, None) is not None}
+    result = {key: getattr(args, key) for key in (*CAP_DEFAULTS, *POLICY_KEYS, "USDB_BOOTSTRAP_SCHEDULE") if getattr(args, key, None) is not None}
     if args.command == "configure" and args.resource_mode == "auto":
         result.setdefault("USDB_STORAGE_PROFILE", "auto")
     if getattr(args, "resource_mode", None) == "manual" and any(key in result for key in POLICY_KEYS):

@@ -208,6 +208,47 @@ class NativeBundleTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(calls.read_text(), "")
 
+    def test_staged_shell_checks_current_process_and_last_probe_before_start(self):
+        layout = native_kit(self.root)
+        self.configure(layout)
+        memory = 64 * policy.GIB
+        with mock.patch.object(node, "_collect_compose_services", return_value={}), \
+             mock.patch.object(node, "effective_memory_bytes", return_value=memory):
+            node.set_resource_policy(layout, "auto", {"USDB_BOOTSTRAP_SCHEDULE": "staged"})
+        env = node.read_env(layout.node_env)
+        env.update(policy.build_resource_plan(memory, "overlap", env).environment())
+        layout.node_env.write_text(node.upsert_env(layout.node_env.read_text(), env))
+        started = "2026-01-20T12:03:05.000000000Z"
+        core = dict(State=dict(Status="running", ExitCode=0, StartedAt=started),
+                    HostConfig=dict(Memory=int(env["BTC_MEMORY_LIMIT"]), MemorySwap=int(env["BTC_MEMORY_SWAP_LIMIT"])),
+                    Config=dict(Image=env["USDB_BITCOIN_IMAGE"], Env=["BTC_DBCACHE_MB=" + env["BTC_DBCACHE_MB"]],
+                                Labels={"com.docker.compose.service": "btc-node"}))
+        binary = install_docker_recorder(self.root / "bin")
+        mock_guard_memory(binary, memory)
+        calls = self.root / "docker-calls.jsonl"
+        environment = {**node._helper_environment(layout), "PATH": str(binary) + os.pathsep + os.environ["PATH"],
+                       "PYTHONDONTWRITEBYTECODE": "1", "NATIVE_DOCKER_CALLS": str(calls),
+                       "NATIVE_INVENTORY": json.dumps([core]), "USDB_STAGED_CORE_STARTED_AT": started}
+        helper = layout.kit_root / "docker/scripts/tools/run_testnet_runtime.sh"
+        error = dict(schema_version="usdb-bitcoin-assumeutxo:v1", bootstrap_ready=False, tip_ready=False,
+                     rpc_available=False, error_kind="rpc_unavailable", error="timeout")
+        for changes, expected in ((dict(NATIVE_CORE_READY="0"), 75),
+                                  (dict(NATIVE_CORE_READY="0", NATIVE_CORE_REPLY=json.dumps(error)), 75),
+                                  (dict(NATIVE_CORE_REPLY=json.dumps(error)), 1),
+                                  (dict(NATIVE_CORE_REPLY="{}"), 1),
+                                  (dict(NATIVE_CORE_REPLY="malformed"), 1),
+                                  (dict(USDB_STAGED_CORE_STARTED_AT="stale"), 1),
+                                  ({}, 0)):
+            with self.subTest(changes=changes):
+                calls.write_text("")
+                result = subprocess.run(["bash", str(helper), "native-start-data"], capture_output=True, text=True,
+                                        env={**environment, **changes}, timeout=15)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                launches = [json.loads(line) for line in calls.read_text().splitlines() if '"up"' in line]
+                self.assertEqual(len(launches), int(expected == 0))
+                if expected == 0:
+                    self.assertEqual(launches[0][-2:], ["balance-history", "usdb-indexer"])
+
     def test_packaged_helpers_refuse_conflicts_before_any_stop_or_start(self):
         layout = native_kit(self.root)
         self.configure(layout)
@@ -246,6 +287,20 @@ class NativeBundleTests(unittest.TestCase):
              mock.patch.object(node, "_chain_component", return_value=node._component_progress("usdb_chain", "WAITING", "not started")), \
              mock.patch.object(node, "controller_observed_state", return_value="STARTING"):
             report = node.collect_node_progress(layout)
+            progress.write_text(json.dumps(dict(phase="importing", imported_coins=20000, scanned_coins=10000)))
+            bh = next(item for item in node.collect_node_progress(layout)["components"] if item["id"] == "balance_history")
+            self.assertIn("Verifying imported prefix: 10,000 / 20,000", bh["detail"])
+            self.assertEqual(bh["bootstrap_progress"]["scanned_coins"], 10000)
+            progress.write_text(json.dumps(dict(phase="replaying", height=943740, target=963800, interrupted=True, published=False)))
+            for service, expected in ((dict(state="running"), "STARTING"), (dict(state="exited", exit_code=0,
+                    oom_killed=False, started_at="2000-01-01T00:00:00Z", finished_at="2100-01-01T00:00:00Z"), "WAITING")):
+                services["balance-history"] = service
+                bh = next(item for item in node.collect_node_progress(layout)["components"] if item["id"] == "balance_history")
+                self.assertEqual(bh["state"], expected)
+                self.assertIn("interrupted", bh["detail"])
+                self.assertTrue(bh["bootstrap_progress"]["interrupted"])
+                self.assertIsNone(bh.get("current"))
+            services["balance-history"] = dict(state="running")
             progress.write_text(json.dumps(dict(phase="replaying", height=943740, target=963800)))
             replay = node.collect_node_progress(layout)
             replay_bh = next(item for item in replay["components"] if item["id"] == "balance_history")
@@ -274,6 +329,21 @@ class NativeBundleTests(unittest.TestCase):
         self.assertNotEqual(report["overall_state"], "READY")
         self.assertEqual(report["native_bootstrap"]["balance_history"]["phase"], "sealed")
         self.assertEqual(components["balance_history"]["bootstrap_progress"], {})
+
+    def test_only_clean_unpublished_interruption_can_resume_the_current_bh_attempt(self):
+        layout = native_kit(self.root)
+        self.configure(layout)
+        progress = Path(node.read_env(layout.node_env)["BH_DATA_HOST_DIR"]) / "bootstrap-progress.json"
+        progress.write_text(json.dumps(dict(phase="replaying", height=935100, interrupted=True, published=False)))
+        clean = dict(state="exited", exit_code=0, oom_killed=False,
+                     started_at="2000-01-01T00:00:00Z", finished_at="2100-01-01T00:00:00Z")
+        for change in ({}, dict(exit_code=1), dict(oom_killed=True), dict(container_error="OCI"),
+                       dict(started_at="2090-01-01T00:00:00Z"), dict(finished_at=None)):
+            services = {"balance-history": {**clean, **change}, "usdb-indexer": clean}
+            with self.subTest(change=change), mock.patch.object(node, "_collect_compose_services", return_value=services):
+                state = node._runtime_lifecycle_status(layout, native_results={})["state"]
+                self.assertEqual(state, "degraded" if change else "starting")
+                self.assertEqual(node._runtime_lifecycle_status(layout)["state"], "degraded")
 
     def test_native_progress_distinguishes_startup_wait_from_probe_and_container_failures(self):
         layout = native_kit(self.root)

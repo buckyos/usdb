@@ -12,7 +12,7 @@ import time
 
 import usdb_node as node
 import bitcoin_startup_progress
-from node_bootstrap_schedule import DataHandoff, STANDARD
+from node_bootstrap_schedule import DataHandoff, SCHEDULES, STAGED
 from node_resource_metrics import CHECKPOINT, DEADLINE
 from bitcoin_import_progress import read_import_progress, timestamp
 from bitcoin_release import UTXO_SIZE
@@ -92,6 +92,34 @@ def parse_core_progress(result):
     return value
 
 
+def _start_after_handoff(layout, action, output_to_stderr, **options):
+    """Rebuild the entire window if the final live probe lost readiness."""
+    try:
+        node.run_helper(layout, "run_testnet_runtime.sh", [action], output_to_stderr=output_to_stderr, **options)
+    except subprocess.CalledProcessError as error:
+        if not options.get("staged_core") or error.returncode != 75:
+            raise
+        return False
+    return True
+
+
+def _overlap_running(env, containers):
+    """Budget release may only use already running writers on the committed plan."""
+    return all(node._resource_container_matches(containers.get(service), env, service)
+               and containers[service].get("started_at")
+               for service in ("btc-node", "balance-history", "usdb-indexer"))
+
+
+def _same_overlap(layout, env, before):
+    """Discard evidence if a process changed while reading the three RPC endpoints."""
+    after = node._resource_containers(layout)
+    loader = after.get("btc-snapshot-bootstrap", {})
+    return (_overlap_running(env, after) and not node._resource_jobs_active(after)
+            and loader.get("state") == "exited" and loader.get("exit_code") == 0
+            and all(after[s]["started_at"] == before[s]["started_at"]
+                    for s in ("btc-node", "balance-history", "usdb-indexer", "btc-snapshot-bootstrap")))
+
+
 def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool, progress_monitor) -> None:
     """Start BH/indexer after activation and file preparation; commit budgets before overlap."""
     env = node.read_env(layout.node_env)
@@ -108,8 +136,8 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
     deadline, heartbeat = time.monotonic() + sync_timeout_secs, 0.0
     started = set()
     preparation_retries = 0
-    # Only the released schedule can drive live services. Candidate profiles are read-only.
-    handoff = DataHandoff(STANDARD)
+    schedule = SCHEDULES[env.get("USDB_BOOTSTRAP_SCHEDULE", "auto")]
+    handoff = DataHandoff(schedule)
     while time.monotonic() < deadline:
         env = node.read_env(layout.node_env)
         containers = node._resource_containers(layout)
@@ -148,11 +176,16 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
         tip_ready = core.get("tip_ready") is True
         phase = env.get("USDB_RESOURCE_PHASE", "manual")
         progress_monitor.set_phase("native-" + phase)
-        data_ready = handoff.observe(core, prepared=prepared,
-                                     started_at=containers.get("btc-node", {}).get("started_at"),
-                                     now=time.monotonic())
+        bitcoin = containers.get("btc-node", {})
+        identity = bitcoin.get("started_at")
+        if schedule == STAGED and not node._resource_container_matches(bitcoin, env, "btc-node"):
+            raise ValueError("Core has not adopted the staged resource plan")
+        data_ready = handoff.observe(core, prepared=prepared, started_at=identity, now=time.monotonic())
+        # Pass only live process identity, never replay a stored readiness flag.
+        admission = {"staged_core": identity} if schedule == STAGED else {}
         if data_ready and managed and phase == "bitcoin":
             node._transition_resources(layout, "overlap", output_to_stderr=output_to_stderr)
+            handoff = DataHandoff(schedule)
             started.clear()
             continue
         if data_ready:
@@ -168,18 +201,36 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
                 elif managed and not node._resource_container_matches(current, env, service):
                     raise ValueError(f"{service} is using a stale native resource allocation")
             if need_start:
-                node.run_helper(layout, "run_testnet_runtime.sh", ["native-start-data"], output_to_stderr=output_to_stderr)
+                if not _start_after_handoff(layout, "native-start-data", output_to_stderr, **admission):
+                    handoff = DataHandoff(schedule)
+                    continue
                 if managed:
                     node._resource_service_started(layout, "balance-history", "usdb-indexer")
                 started.update(("balance-history", "usdb-indexer"))
-        bh, _ = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["data-status"], "balance-history")
-        indexer, _ = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["indexer-status"], "usdb-indexer")
-        consensus = bh and indexer and bh["consensus_ready"] and indexer["consensus_ready"]
-        if (baseline and prepared and tip_ready and consensus
+        # Once both writers have been admitted, releasing their old budgets is
+        # not a new start. A slow background flush must not force the old Core
+        # to earn a second 60s startup window just to shut down. All new starts
+        # still need a full window under the new allocation.
+        release_overlap = (schedule == STAGED and phase == "overlap" and prepared and baseline
+                           and tip_ready and core.get("rpc_available") is True
+                           and _overlap_running(env, containers))
+        consensus = None
+        if schedule != STAGED or data_ready or release_overlap:
+            bh, _ = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["data-status"], "balance-history")
+            indexer, _ = node._read_service_readiness(layout, "run_testnet_runtime.sh", ["indexer-status"], "usdb-indexer")
+            if bh and indexer:
+                consensus = bh["consensus_ready"] is True and indexer["consensus_ready"] is True
+        can_transition = release_overlap if schedule == STAGED and phase == "overlap" else data_ready
+        if (can_transition and tip_ready and consensus
                 and (not managed or not node.runtime_policy(env) or node.chain_resources_ready(env)
                      or not node._resource_jobs_active(containers))):
             if managed and not node.chain_resources_ready(env):
+                if release_overlap and not _same_overlap(layout, env, containers):
+                    handoff = DataHandoff(schedule)
+                    time.sleep(5)
+                    continue
                 node._transition_resources(layout, "catchup" if node.runtime_policy(env) else "steady", output_to_stderr=output_to_stderr)
+                handoff = DataHandoff(schedule)
                 started.clear()
                 continue
             if any(containers.get(service, {}).get("state") != "running" for service in ("usdb-chain",)):
@@ -187,7 +238,9 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
                     raise ValueError("USDB chain exited after native startup")
                 if managed:
                     node._resource_prepare_restart(layout, "usdb-chain")
-                node.run_helper(layout, "run_testnet_runtime.sh", ["up-chain"], sync_timeout_secs=0, output_to_stderr=output_to_stderr)
+                if not _start_after_handoff(layout, "up-chain", output_to_stderr, sync_timeout_secs=0, **admission):
+                    handoff = DataHandoff(schedule)
+                    continue
                 if managed:
                     node._resource_service_started(layout, "usdb-chain")
                 started.add("usdb-chain")
@@ -201,8 +254,19 @@ def start_native_node(layout, *, sync_timeout_secs: int, output_to_stderr: bool,
                 progress_monitor.set_phase("ready")
                 return
         if time.monotonic() >= heartbeat:
+            detail = ""
+            # A gated or unavailable observation says nothing about actual consensus readiness.
+            consensus_status = str(bool(consensus))
+            if schedule == STAGED:
+                if not (data_ready or release_overlap):
+                    consensus_status = "not sampled (awaiting stable Core tip)"
+                elif consensus is None:
+                    consensus_status = "unavailable"
+                detail = (f", staged stable tip={handoff.stable_seconds}/{schedule.tip_stable_seconds}s, "
+                          f"RPC available={core.get('rpc_available') is True}, "
+                          f"foreground={core.get('active_height')}, background={core.get('background_height')}")
             node._print_startup_phase("native-" + phase,
-                f"Core baseline={baseline}, file prepared={prepared}, foreground ready={tip_ready}, history validated={core.get('history_validated', False)}, services consensus ready={bool(consensus)}",
+                f"Core baseline={baseline}, file prepared={prepared}, foreground ready={tip_ready}, history validated={core.get('history_validated', False)}, services consensus ready={consensus_status}{detail}",
                 output_to_stderr=output_to_stderr)
             heartbeat = time.monotonic() + 60
         time.sleep(5)
@@ -366,6 +430,18 @@ def _recorded_preparation_complete(activation, expected):
             and isinstance(snapshot, dict)
             and all(snapshot.get(key) == expected[key] for key in ("base_height", "base_hash", "file_sha256"))
             and isinstance(report, dict) and report.get("bootstrap_ready") is True)
+
+
+def interrupted_bootstrap(service, progress):
+    """Only a clean exit with its own unpublished stop report is resumable."""
+    if (service.get("state") != "exited" or service.get("exit_code") != 0
+            or service.get("oom_killed") is not False or service.get("container_error")
+            or progress.get("interrupted") is not True or progress.get("published") is not False
+            or progress.get("phase") not in {"starting", "importing", "replaying", "waiting_for_blocks", "verifying"}):
+        return False
+    start, end = timestamp(service.get("started_at")), timestamp(service.get("finished_at"))
+    modified = progress.get("observed_file_mtime")
+    return start is not None and end is not None and type(modified) in (float, int) and start <= modified <= end
 
 
 def _balance_history_progress(item, readiness, bootstrap, core, activation, *, base, origin, stable_lag, max_height=0xFFFFFFFF):
@@ -705,6 +781,21 @@ def collect_native_progress(layout, *, controller_state: str | None = None, life
                 base=int(env["BH_ASSUMEUTXO_BASE_HEIGHT"]), origin=int(env["USDB_GENESIS_BLOCK_HEIGHT"]),
                 stable_lag=node.btc_registry_stable_lag_blocks(layout.network_identity["btc_activation_registry_id"]),
                 max_height=int(env.get("BH_SYNC_MAX_SYNC_BLOCK_HEIGHT", 0xFFFFFFFF)))
+        if component == "balance_history" and not readiness:
+            actual = services.get(service, {})
+            if (interrupted_bootstrap(actual, bootstrap) or
+                    (actual.get("state") == "running" and bootstrap.get("interrupted") is True
+                     and bootstrap.get("published") is False)):
+                # A previous journal is never proof of progress by a new process.
+                state = "STARTING" if actual.get("state") == "running" else "WAITING"
+                item = node._component_progress(component, state,
+                    "Native bootstrap interrupted; waiting to resume from the database checkpoint")
+                item["bootstrap_progress"] = node.node_observation.bootstrap_progress(bootstrap)
+            elif (bootstrap.get("phase") == "importing" and item["state"] == "IMPORTING"
+                  and type(bootstrap.get("scanned_coins")) is int and type(bootstrap.get("imported_coins")) is int
+                  and 0 <= bootstrap["scanned_coins"] < bootstrap["imported_coins"]):
+                item["detail"] = (f"Verifying imported prefix: {bootstrap['scanned_coins']:,} / "
+                                  f"{bootstrap['imported_coins']:,} UTXOs")
         item["readiness"] = evidence
         if startup and item["state"] == "WAITING" and services.get(service) is None:
             item["detail"] = ("Waiting for Bitcoin Core initialization before native service startup" if component == "balance_history"

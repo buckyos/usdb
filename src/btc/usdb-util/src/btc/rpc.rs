@@ -159,6 +159,9 @@ impl BTCRpcClient {
             None => attempt().map_err(|error| error.message),
         };
         result.map_err(|error| {
+            if error.starts_with("Native bootstrap RPC cancelled: operation=") {
+                return error;
+            }
             let msg = format!("{operation} failed: {error}");
             error!("{msg}");
             msg
@@ -229,6 +232,33 @@ impl BTCRpcClient {
         self.read_rpc(&format!("get_block_hash height={block_height}"), |client| {
             client.get_block_hash(block_height as u64)
         })
+    }
+
+    /// Read one bounded range in height order. JSON-RPC maps responses by id, not wire order.
+    pub fn get_block_hashes(&self, start: u32, end: u32) -> Result<Vec<BlockHash>, String> {
+        use bitcoincore_rpc::jsonrpc;
+        if start > end || end - start >= 128 {
+            return Err("Expected 1..=128 canonical block hashes".to_string());
+        }
+        let params: Vec<_> = (start..=end).map(|h| jsonrpc::arg([h])).collect();
+        self.read_rpc(
+            &format!("get_block_hashes start={start} end={end}"),
+            |client| {
+                let rpc = client.get_jsonrpc_client();
+                let requests: Vec<_> = params
+                    .iter()
+                    .map(|p| rpc.build_request("getblockhash", Some(p)))
+                    .collect();
+                rpc.send_batch(&requests)?
+                    .into_iter()
+                    .map(|reply| {
+                        Ok(reply
+                            .ok_or(jsonrpc::Error::WrongBatchResponseSize)?
+                            .result::<BlockHash>()?)
+                    })
+                    .collect()
+            },
+        )
     }
 
     pub fn get_block_by_hash(&self, block_hash: &BlockHash) -> Result<Block, String> {

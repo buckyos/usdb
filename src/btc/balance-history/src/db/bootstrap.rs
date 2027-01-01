@@ -82,9 +82,14 @@ impl BalanceHistoryDB {
             verifier.verify(&origin, cancelled, &mut track)?;
             Ok(origin)
         })();
-        result.inspect_err(|error| {
-            log::error!(
-                "Native balance verification failed: height={height}, stage={}, last_observed_scanned={}, elapsed_seconds={:.1}, error={error}",
+        result.inspect_err(|error: &String| {
+            let (level, outcome) = if error.starts_with("Native bootstrap cancelled ") && cancelled() {
+                (log::Level::Info, "interrupted")
+            } else {
+                (log::Level::Error, "failed")
+            };
+            log::log!(level,
+                "Native balance verification {outcome}: height={height}, stage={}, last_observed_scanned={}, elapsed_seconds={:.1}, error={error}",
                 latest.map_or("initializing", |p| p.stage.as_str()),
                 latest.map_or(0, |p| p.scanned),
                 started.elapsed().as_secs_f64()

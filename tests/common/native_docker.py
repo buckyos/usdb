@@ -14,7 +14,9 @@ with open(os.environ["NATIVE_DOCKER_CALLS"], "a") as output:
 if args[0] == "compose":
     if "exec" in args:
         ready = os.environ.get("NATIVE_CORE_READY", "1") == "1"
-        print(json.dumps(dict(schema_version="usdb-bitcoin-assumeutxo:v1", bootstrap_ready=ready, active_height=935000)))
+        normal = dict(schema_version="usdb-bitcoin-assumeutxo:v1", rpc_available=True,
+                      tip_ready=ready, bootstrap_ready=ready, active_height=935000)
+        print(os.environ.get("NATIVE_CORE_REPLY", json.dumps(normal)))
         raise SystemExit(0 if ready else 1)
     if "ps" in args:
         print("fixture-container")

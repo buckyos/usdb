@@ -91,7 +91,7 @@ impl CanonicalBlockLoader {
         Ok(enabled)
     }
 
-    fn refresh(&self) -> bool {
+    fn refresh(&self, hashes: &[BlockHash]) -> bool {
         let begin = Instant::now();
         let result = (|| {
             let mut index = self.index.lock().unwrap();
@@ -102,10 +102,11 @@ impl CanonicalBlockLoader {
                     self.magic,
                 )?);
             }
-            index
-                .as_ref()
-                .unwrap()
-                .refresh(&|| self.stopped.load(Ordering::Relaxed))
+            let index = index.as_ref().unwrap();
+            if index.covers(hashes)? {
+                return Ok(0);
+            }
+            index.refresh(&|| self.stopped.load(Ordering::Relaxed))
         })();
         match result {
             Ok(count) => {
@@ -156,16 +157,38 @@ impl CanonicalBlockLoader {
     // or a reorg during retrieval from silently defining the block batch's logical order.
     fn canonical_range(&self, start: u32, end: u32, local: bool) -> Result<Vec<Block>, String> {
         let mut blocks = Vec::new();
-        let mut parent = start
-            .checked_sub(1)
-            .map(|h| self.rpc.get_block_hash(h))
-            .transpose()?;
+        // Fetch the parent and requested hashes together, keeping the independent
+        // end check below. Near tip retain the scalar RPC path.
+        let first = start.saturating_sub(1);
+        let mut hashes = Vec::new();
+        if local {
+            for from in (first..=end).step_by(128) {
+                if self.stopped.load(Ordering::Relaxed) {
+                    return Err("Canonical block loader stopped".to_string());
+                }
+                let to = from.saturating_add(127).min(end);
+                let chunk = self.rpc.get_block_hashes(from, to)?;
+                if chunk.len() != (to - from + 1) as usize {
+                    return Err("Incomplete canonical block hash batch".to_string());
+                }
+                hashes.extend(chunk);
+            }
+        }
+        let lookup = |h: u32| {
+            if local {
+                Ok(hashes[(h - first) as usize])
+            } else {
+                self.rpc.get_block_hash(h)
+            }
+        };
+        let mut parent = start.checked_sub(1).map(lookup).transpose()?;
+        let use_index = local && self.refresh(&hashes[(start - first) as usize..]);
         for height in start..=end {
             if self.stopped.load(Ordering::Relaxed) {
                 return Err("Canonical block loader stopped".to_string());
             }
-            let hash = self.rpc.get_block_hash(height)?;
-            let block = if local {
+            let hash = lookup(height)?;
+            let block = if use_index {
                 self.payload(&hash)?
             } else {
                 let block = self.rpc.get_block_by_hash(&hash)?;
@@ -189,6 +212,70 @@ impl CanonicalBlockLoader {
             self.stats()
         );
         Ok(blocks)
+    }
+}
+
+/// Best-effort header discovery runs only while a long native import has work to do.
+/// Joining on drop releases the disposable RocksDB lock before replay opens the cache.
+pub(crate) struct IndexWarmup {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IndexWarmup {
+    pub(crate) fn start(config: &BalanceHistoryConfigRef, backlog: u32) -> Option<Self> {
+        if backlog as usize <= config.sync.local_loader_threshold {
+            return None;
+        }
+        let data_dir = config.btc.data_dir();
+        if !data_dir.join("blocks").is_dir() {
+            return None;
+        }
+        let cache_dir = config.root_dir.join("local-block-index");
+        let magic = config.btc.block_magic();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("bh-local-index".into())
+            .spawn(move || {
+                let started = Instant::now();
+                match CanonicalBlockIndex::open(&data_dir, &cache_dir, magic)
+                    .and_then(|index| index.warm(&|| cancelled.load(Ordering::Relaxed)))
+                {
+                    Ok(count) => log::info!(
+                        "Local block index warmup finished: records={count}, elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => log::warn!("Local block index warmup unavailable: {error}"),
+                }
+            })
+            .map_err(|error| log::warn!("Cannot start local block index warmup: {error}"))
+            .ok()?;
+        Some(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for IndexWarmup {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.finish();
+    }
+}
+
+impl IndexWarmup {
+    pub(crate) fn finish(&mut self) {
+        if self
+            .worker
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            log::warn!(
+                "Local block index warmup worker failed; falling back to on-demand discovery"
+            );
+        }
     }
 }
 
@@ -240,7 +327,7 @@ impl BTCClient for CanonicalBlockLoader {
         self.payload(hash)
     }
     fn get_block_by_height(&self, height: u32) -> Result<Block, String> {
-        if self.use_local(height)? && self.refresh() {
+        if self.use_local(height)? {
             return self
                 .canonical_range(height, height, true)
                 .map(|mut b| b.remove(0));
@@ -252,14 +339,14 @@ impl BTCClient for CanonicalBlockLoader {
         if start > end {
             return Err("Invalid canonical block range".to_string());
         }
-        let local = self.use_local(start)? && self.refresh();
+        let local = self.use_local(start)?;
         self.canonical_range(start, end, local)
     }
     async fn get_blocks(&self, start: u32, end: u32) -> Result<Vec<Block>, String> {
         if start > end {
             return Err("Invalid canonical block range".to_string());
         }
-        if self.use_local(start)? && self.refresh() {
+        if self.use_local(start)? {
             return self.canonical_range(start, end, true);
         }
         let blocks = self.rpc.get_blocks(start, end).await?;

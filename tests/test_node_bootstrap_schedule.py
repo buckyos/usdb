@@ -12,12 +12,14 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker/scripts/tools"))
+import assumeutxo_node as native
 import node_bootstrap_schedule as schedule
 import node_resource_guard as guard
 import resource_policy as policy
 import usdb_node as node
 from common.native_docker import install_docker_recorder, mock_guard_memory
 from common.native_node import native_kit
+from common.runtime_resources import RuntimeResources
 
 
 GB = 1_000_000_000
@@ -50,6 +52,7 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual([sum(p.limits[k] for k in p.budgeted_keys) // policy.MIB for p in plans[:2]],
                              [17 * 1024, 18176])
             self.assertEqual((early.dbcache_mib, overlap.dbcache_mib), (4096, 1536))
+            self.assertEqual(early.limits["BTC_MEMORY_LIMIT"], 16 * policy.GIB)
             self.assertEqual(overlap.balance_cache_bytes + overlap.utxo_cache_bytes, 3 * policy.GIB)
             self.assertEqual(catchup.runtime_budget, "core-catchup")
             self.assertTrue(steady.compact_runtime)
@@ -64,10 +67,12 @@ class BootstrapTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     schedule.preview(net + reserve - 1, option, env)
                 schedule.preview(net + reserve, option, env)
+        capped = schedule.preview(24 * GB, schedule.STAGED, dict(NATIVE, USDB_BTC_IBD_MEMORY_CAP="8g"))
+        self.assertEqual(capped[0].limits["BTC_MEMORY_LIMIT"], 8 * policy.GIB)
         for change in (dict(USDB_RESOURCE_MODE="manual"), dict(SNAPSHOT_MODE="none"),
                        dict(USDB_MINTING_ENABLED="1"), dict(BTC_TXINDEX="1"), dict(USDB_CHAIN_GCMODE="archive"),
                        dict(USDB_CHAIN_EXTRA_ARGS="--gcmode archive"), dict(USDB_CHAIN_TRACING="1"),
-                       dict(USDB_BH_MEMORY_CAP="7g"), dict(USDB_BTC_IBD_MEMORY_CAP="15g"),
+                       dict(USDB_BH_MEMORY_CAP="7g"), dict(USDB_BTC_IBD_MEMORY_CAP="7g"),
                        dict(USDB_BTC_OVERLAP_MEMORY_CAP="7g"), dict(USDB_BTC_STEADY_MEMORY_CAP="1g"),
                        dict(USDB_RESOURCE_MEMORY_PERCENT="91"), dict(USDB_STORAGE_PROFILE="unknown")):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -75,8 +80,29 @@ class BootstrapTests(unittest.TestCase):
         for phase in ("bitcoin", "overlap"):
             with self.assertRaisesRegex(ValueError, "32 GB"):
                 policy.build_resource_plan(24 * GB, phase, NATIVE)
-        with self.assertRaisesRegex(ValueError, "only auto"):
+        with self.assertRaisesRegex(ValueError, "automatic resource policy v2"):
             policy.validate_resource_environment(dict(NATIVE, USDB_BOOTSTRAP_SCHEDULE="staged"))
+
+    def test_staged_deployment_matches_preview_and_rejects_incompatible_options(self):
+        args = node.build_parser().parse_args(["configure", "--bootstrap-schedule", "staged",
+                                              "--storage-profile", "balanced", "--memory-percent", "85"])
+        caps = node._resource_caps_from_args(args)
+        with mock.patch.object(node, "effective_memory_bytes", return_value=24 * GB):
+            env = node._resource_policy_updates("auto", {**NATIVE, **caps})
+            for expected in schedule.preview(24 * GB, schedule.STAGED, NATIVE):
+                actual = policy.build_resource_plan(24 * GB, expected.phase, env)
+                self.assertEqual(actual, replace(expected, policy_version="2"))
+                policy.validate_resource_environment({**env, **actual.environment()}, 24 * GB)
+            for option in (dict(USDB_RESOURCE_MODE="manual"), dict(USDB_BOOTSTRAP_SCHEDULE="invalid"),
+                           dict(USDB_CHAIN_GCMODE="archive"), dict(USDB_CHAIN_TRACING="1"),
+                           dict(USDB_MINTING_ENABLED="1"), dict(BTC_TXINDEX="1"),
+                           dict(SNAPSHOT_MODE="none"), dict(BTC_MEMORY_LIMIT=str(8 * policy.GIB))):
+                with self.subTest(option=option), self.assertRaises(ValueError):
+                    policy.validate_resource_environment({**env, **option}, 24 * GB)
+            with self.assertRaisesRegex(ValueError, "24 GB"):
+                policy.validate_resource_environment(env, 24 * GB - 1)
+            with self.assertRaisesRegex(ValueError, "32 GB"):
+                node._resource_policy_updates("auto", NATIVE)
 
     def test_released_schedule_uses_existing_phase_plans_and_forgets_runtime_markers(self):
         for memory, profile, percent, minting in product((32 * GB, 42054799360, 64 * policy.GIB, 128 * policy.GIB),
@@ -134,6 +160,149 @@ class BootstrapTests(unittest.TestCase):
                      dict(state="paused", memory=0), dict(state="restarting", memory=17 * policy.GIB)):
             with self.assertRaises(ValueError):
                 policy.check_concurrent_services(plan, {"btc-node": item}, ("btc-node",))
+
+
+class StagedRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        r = self.runtime = RuntimeResources(Path(temporary.name))
+        r.memory = 24 * GB
+        r.core["history_validated"] = False
+        r.containers.clear()
+        stack = self.enterContext(r.patches())
+        stack.enter_context(mock.patch.object(native.time, "monotonic", side_effect=lambda: r.tick))
+        stack.enter_context(mock.patch.object(native.time, "sleep", side_effect=r.sleep))
+        stack.enter_context(mock.patch.object(node, "_runtime_lifecycle_status", return_value=dict(state="ready")))
+        stack.enter_context(mock.patch.object(node, "_print_startup_phase"))
+        env = node._resource_policy_updates("auto", dict(NATIVE, USDB_BOOTSTRAP_SCHEDULE="staged",
+            USDB_BITCOIN_IMAGE="bitcoin@sha256:1", USDB_SERVICES_IMAGE="services@sha256:2"))
+        r.layout.node_env.write_text(node.upsert_env("", env))
+        self.writes = []
+        def helper(layout, script, args, **kwargs):
+            if args[0] in {"native-start-data", "up-chain"}:
+                self.assertTrue(r.core["tip_ready"])
+                self.assertEqual(kwargs["staged_core"], r.containers["btc-node"]["started_at"])
+                self.writes.append((args[0], r.tick))
+            return r.helper(layout, script, args, **kwargs)
+        node.run_helper.side_effect = helper
+
+    def start(self, timeout=500):
+        native.start_native_node(self.runtime.layout, sync_timeout_secs=timeout,
+                                 output_to_stderr=False, progress_monitor=mock.Mock())
+
+    def test_fresh_staged_rechecks_after_each_restart_and_never_waits_for_background(self):
+        r = self.runtime
+        r.core["tip_ready"] = False
+        r.advance = lambda: r.core.update(tip_ready=r.tick >= 30, rpc_available=r.tick != 60)
+        self.start()
+        self.assertEqual(self.writes, [("native-start-data", 190), ("native-start-data", 260), ("up-chain", 260)])
+        self.assertEqual([phase for action, phase in r.events if action == "start"], ["bitcoin", "overlap", "catchup"])
+        self.assertEqual(node.read_env(r.layout.node_env)["USDB_RESOURCE_RUNTIME_BUDGET"], "core-catchup")
+        self.assertFalse(r.core["history_validated"])
+        self.assertFalse(node._read_resource_state(r.layout)["recover_services"])
+
+    def test_budget_release_after_rpc_gaps_still_rechecks_new_core_before_writes(self):
+        r = self.runtime
+        r.ready = False
+        def advance():
+            r.core["rpc_available"] = r.tick not in {135, 145, 160}
+            r.ready = r.tick >= 145
+        r.advance = advance
+        self.start()
+        # An unavailable sample at 145 cannot release the budget. At 150 all
+        # existing writers and Core are ready. The new Core then has its own gap.
+        self.assertEqual(self.writes, [("native-start-data", 130), ("native-start-data", 225), ("up-chain", 225)])
+
+    def test_budget_release_checks_process_identity_after_reading_consensus(self):
+        r = self.runtime
+        r.ready = False
+        def advance():
+            r.ready = r.tick >= 140
+            r.core["rpc_available"] = r.tick != 135
+        r.advance = advance
+        def readiness(layout, helper, args, service):
+            if r.tick == 140 and service == "usdb-indexer":
+                r.containers["btc-node"]["started_at"] = "2026-10-16T00:00:00+00:00"
+            return r.readiness(layout, helper, args, service)
+        node._read_service_readiness.side_effect = readiness
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            self.start(145)
+        self.assertEqual(node.read_env(r.layout.node_env)["USDB_RESOURCE_PHASE"], "overlap")
+        self.assertEqual(self.writes, [("native-start-data", 130)])
+
+    def test_deferred_consensus_probe_is_not_reported_as_a_negative_result(self):
+        self.runtime.core["tip_ready"] = False
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            self.start(75)
+        heartbeats = [call.args[1] for call in node._print_startup_phase.call_args_list
+                      if call.args[0].startswith("native-")]
+        self.assertTrue(heartbeats)
+        for message in heartbeats:
+            self.assertIn("services consensus ready=not sampled", message)
+            self.assertNotIn("services consensus ready=False", message)
+
+    def test_restart_after_core_stop_never_reuses_pre_restart_readiness(self):
+        r = self.runtime
+        r.crash = "down"
+        with self.assertRaisesRegex(RuntimeError, "after down"):
+            self.start()
+        self.assertTrue(node._read_resource_state(r.layout)["pending"])
+        r.core["tip_ready"] = False
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            self.start(120)
+        self.assertFalse(self.writes)
+        r.core["tip_ready"] = True
+        self.start()
+        self.assertEqual(self.writes[0][1], 245)
+        self.assertFalse(node._read_resource_state(r.layout)["pending"])
+
+    def test_final_probe_can_defer_but_compose_errors_remain_fatal(self):
+        attempts = []
+        previous = node.run_helper.side_effect
+        def race(layout, script, args, **kwargs):
+            if args[0] == "native-start-data":
+                attempts.append(self.runtime.tick)
+                raise subprocess.CalledProcessError(75 if len(attempts) == 1 else 1, script)
+            return previous(layout, script, args, **kwargs)
+        node.run_helper.side_effect = race
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.start()
+        self.assertEqual(attempts, [130, 190])
+        self.assertFalse(self.writes)
+
+    def test_chain_tip_race_defers_for_a_full_new_window(self):
+        attempts = []
+        previous = node.run_helper.side_effect
+
+        def race(layout, script, args, **kwargs):
+            if args[0] == "up-chain":
+                attempts.append(self.runtime.tick)
+                if len(attempts) == 1:
+                    raise subprocess.CalledProcessError(75, script)
+            return previous(layout, script, args, **kwargs)
+
+        node.run_helper.side_effect = race
+        self.start()
+        self.assertEqual(attempts[1] - attempts[0], 60)
+        self.assertFalse(node._read_resource_state(self.runtime.layout)["recover_services"])
+
+    def test_guard_rejects_missing_or_stale_process_identity(self):
+        r = self.runtime
+        env = node.read_env(r.layout.node_env)
+        env.update(policy.build_resource_plan(r.memory, "overlap", env).environment())
+        r.layout.node_env.write_text(node.upsert_env("", env))
+        core = r.container("btc-node")
+        with mock.patch.object(guard, "effective_memory_bytes", return_value=r.memory), \
+                mock.patch.object(guard.subprocess, "run", return_value=mock.Mock(stdout="a"*64)), \
+                mock.patch.object(node, "_inspect_resource_containers", return_value={"btc-node": core}):
+            for identity in ("", "earlier", core["started_at"]):
+                with mock.patch.dict(os.environ, USDB_STAGED_CORE_STARTED_AT=identity):
+                    if identity == core["started_at"]:
+                        guard.check_start(r.layout.node_env, ("balance-history", "usdb-indexer"))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "fresh evidence"):
+                            guard.check_start(r.layout.node_env, ("balance-history", "usdb-indexer"))
 
 
 class KitTests(unittest.TestCase):

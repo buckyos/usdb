@@ -44,6 +44,15 @@ def check_start(path: Path, services: tuple[str, ...]) -> None:
             ids.append(identifier)
     observed = node._inspect_resource_containers(ids) if ids else {}
     check_concurrent_services(plan, observed, services)
+    # The separate recreate-chain action only replaces an already initialized
+    # role under the mining/peer operation lock. It has its own readiness gates.
+    if plan.bootstrap_schedule == "staged" and services != ("usdb-chain",) and set(services).intersection(
+            {"balance-history", "usdb-indexer", "usdb-chain-init", "usdb-chain"}):
+        started = os.environ.get("USDB_STAGED_CORE_STARTED_AT")
+        core = observed.get("btc-node")
+        if (not started or not node._resource_container_matches(core, env, "btc-node")
+                or core.get("started_at") != started):
+            raise ValueError("staged handoff needs fresh evidence for the current Core process; run usdb-node up")
 
 
 if __name__ == "__main__":

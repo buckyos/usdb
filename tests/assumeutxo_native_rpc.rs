@@ -466,3 +466,65 @@ fn runtime_range_cancellation_stops_before_requesting_the_suffix() {
     assert!(handle.join().unwrap().unwrap_err().contains("cancelled"));
     assert_eq!(requests.load(Ordering::Relaxed), 2); // Hash and payload for block 102 only.
 }
+
+#[test]
+fn local_hash_batch_matches_ids_and_rejects_partial_invalid_or_failed_replies() {
+    let chain = fixture();
+    for fault in [
+        "none",
+        "missing",
+        "duplicate",
+        "unexpected",
+        "rpc",
+        "malformed",
+    ] {
+        let work = Workspace::new();
+        let cfg = chain.native_config(&work.0, 103);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let hashes: Vec<_> = chain.blocks[101..=103]
+            .iter()
+            .map(|block| block.block_hash())
+            .collect();
+        let answers = hashes.clone();
+        let server = native_rpc::RpcServer::new(move |requests| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let requests = requests.as_array().unwrap();
+            assert_eq!(requests.len(), 3);
+            let mut replies: Vec<_> = requests
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    assert_eq!(q["method"], "getblockhash");
+                    assert_eq!(q["params"], json!([101 + i]));
+                    json!({"id": q["id"], "result": answers[i], "error": null})
+                })
+                .collect();
+            match fault {
+                "missing" => {
+                    replies.pop();
+                }
+                "duplicate" => replies[0]["id"] = replies[1]["id"].clone(),
+                "unexpected" => replies[1]["id"] = json!(99999),
+                "rpc" => {
+                    replies[1]["error"] = json!({"code":-8,"message":"height out of range"});
+                    replies[1]["result"] = Value::Null;
+                }
+                "malformed" => replies[1]["result"] = json!("bad"),
+                _ => {}
+            }
+            replies.reverse();
+            (200, Value::Array(replies))
+        });
+        let client = create_btc_rpc_client(&connect(&cfg, &server)).unwrap();
+        assert!(client.get_block_hashes(2, 1).is_err());
+        assert!(client.get_block_hashes(0, 128).is_err());
+        let actual = client.get_block_hashes(101, 103);
+        if fault == "none" {
+            assert_eq!(actual.unwrap(), hashes);
+        } else {
+            assert!(actual.is_err(), "{fault}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}

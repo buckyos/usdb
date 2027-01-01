@@ -361,3 +361,42 @@ fn native_bootstrap_sparse_local_replay_preserves_full_replay_commit_without_rpc
             .unwrap()
     );
 }
+
+#[test]
+fn warmup_covers_sparse_files_and_hits_skip_new_unrelated_physical_records() {
+    let work = Workspace::new();
+    let cfg = loader_config(&work, 1);
+    let chain = chain("blocks");
+    let dir = cfg.btc.data_dir().join("blocks");
+    fs::create_dir_all(&dir).unwrap();
+    let frame_a = frame(cfg.btc.block_magic(), &chain.blocks[102]);
+    let frame_b = frame(cfg.btc.block_magic(), &chain.blocks[103]);
+    write_file(&dir.join("blk00002.dat"), &frame_a, [0; 8], 0);
+    write_file(&dir.join("blk00041.dat"), &frame_b.repeat(4097), [0; 8], 0);
+    assert!(crate::btc::IndexWarmup::start(&cfg, 1).is_none());
+    let mut warmup = crate::btc::IndexWarmup::start(&cfg, 2).unwrap();
+    warmup.finish();
+    drop(warmup);
+    write_file(&dir.join("blk00055.dat"), &frame_a.repeat(4096), [0; 8], 0);
+    let rpc = GrowingChain::new(chain.clone(), 113);
+    let loader = CanonicalBlockLoader::new(rpc.client(), &cfg).unwrap();
+    assert_eq!(
+        loader.load_block_range(102, 103).unwrap(),
+        chain.blocks[102..=103]
+    );
+    assert_eq!(loader.stats().indexed_records, 0);
+    assert_eq!(loader.stats().local_blocks, 2);
+    // Invalidate one cached position. A fresh candidate should be found on the next attempt.
+    fs::remove_file(dir.join("blk00002.dat")).unwrap();
+    assert_eq!(
+        loader.load_block_range(102, 103).unwrap(),
+        chain.blocks[102..=103]
+    );
+    assert_eq!(loader.stats().rpc_blocks, 1);
+    assert_eq!(
+        loader.load_block_range(102, 103).unwrap(),
+        chain.blocks[102..=103]
+    );
+    assert_eq!(loader.stats().local_blocks, 5);
+    assert_eq!(loader.stats().indexed_records, 4096);
+}

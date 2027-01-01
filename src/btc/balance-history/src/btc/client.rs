@@ -20,6 +20,10 @@ pub trait BTCClient: Send + Sync {
 
     fn get_latest_block_height(&self) -> Result<u32, String>;
     fn get_block_hash(&self, block_height: u32) -> Result<BlockHash, String>;
+    /// Inclusive canonical range. Fixtures and non-batching clients keep their scalar lookup.
+    fn get_block_hashes(&self, start: u32, end: u32) -> Result<Vec<BlockHash>, String> {
+        (start..=end).map(|h| self.get_block_hash(h)).collect()
+    }
     /// Poll height without nesting the data-read retry policy.
     fn poll_block_height(&self) -> Result<u32, String> {
         self.get_latest_block_height()

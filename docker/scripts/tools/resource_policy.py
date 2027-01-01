@@ -12,6 +12,8 @@ GIB = 1024**3
 # A nominal 32 GB machine must expose at least 32 decimal GB to the OS/controller.
 MIN_HOST_MEMORY_BYTES = 32_000_000_000
 MIN_RUNTIME_MEMORY_BYTES = 16_000_000_000
+MIN_STAGED_MEMORY_BYTES = 24_000_000_000
+SCHEDULE_KEY = "USDB_BOOTSTRAP_SCHEDULE"
 POLICY_VERSION_KEY = "USDB_RESOURCE_POLICY_VERSION"
 # Bound boot-time accounting drift; real capacity and phase minima still apply.
 HOST_MEMORY_DRIFT_MAX_BYTES = 16 * MIB
@@ -178,6 +180,7 @@ class ResourcePlan:
     core_released: bool = False
     runtime_budget: str | None = None
     ord_resource_policy: str = "adaptive-v1"
+    bootstrap_schedule: str = "auto"
 
     @property
     def budgeted_keys(self) -> set[str]:
@@ -212,6 +215,7 @@ class ResourcePlan:
             **({"USDB_STORAGE_PROFILE": self.storage_profile,
                 "USDB_RESOURCE_MEMORY_PERCENT": str(self.memory_percent),
                 "ORD_STARTUP_DEFERRED": str(int(self.ord_deferred))} if self.storage_profile else {}),
+            **({SCHEDULE_KEY: self.bootstrap_schedule} if self.bootstrap_schedule != "auto" else {}),
             "USDB_RESOURCE_MODE": "auto",
             "USDB_RESOURCE_HOST_MEMORY_BYTES": str(self.host_memory_bytes),
             "USDB_RESOURCE_PHASE": self.phase,
@@ -255,7 +259,7 @@ def check_concurrent_services(plan: ResourcePlan, containers: dict[str, dict],
     for service in sorted(set(active).union(starting)):
         # Existing v1/v2 jobs may finish against a reserved slot during handoff.
         # This never grants a new start, or permits use of an unreserved slot.
-        if service not in allowed and (starting or SERVICE_MEMORY_KEYS[service] not in reserved):
+        if service not in allowed and (plan.bootstrap_schedule == "staged" or starting or SERVICE_MEMORY_KEYS[service] not in reserved):
             phase = "exclusive Bitcoin memory phase" if plan.phase == "bitcoin" else plan.phase
             raise ValueError(f"{service} is not permitted during {phase}")
         key = SERVICE_MEMORY_KEYS[service]
@@ -280,6 +284,14 @@ def check_concurrent_services(plan: ResourcePlan, containers: dict[str, dict],
 
 
 def build_resource_plan(host_memory: int, phase: str, env: dict[str, str]) -> ResourcePlan:
+    """Choose the persisted schedule before computing the phase or runtime budget."""
+    if env.get(SCHEDULE_KEY, "auto") != "auto":
+        from node_bootstrap_schedule import staged_plan
+        return staged_plan(host_memory, phase, env)
+    return _standard_plan(host_memory, phase, env)
+
+
+def _standard_plan(host_memory: int, phase: str, env: dict[str, str]) -> ResourcePlan:
     """Reserve a bounded Ord catch-up ceiling without spending other services' minima."""
     if env.get("USDB_ORD_RESOURCE_POLICY") == "adaptive-v2":
         return _ord_adaptive_v2_plan(host_memory, phase, env)
@@ -650,10 +662,14 @@ def same_host_memory_capacity(recorded: int, observed: int) -> bool:
 
 def validate_resource_environment(env: dict[str, str], host_memory: int | None = None) -> None:
     """Validate persisted budgets without guessing host RAM inside a service container."""
-    if env.get("USDB_BOOTSTRAP_SCHEDULE", "auto") != "auto":
-        raise ValueError("only auto bootstrap can be deployed; use resources --bootstrap-schedule for previews")
-    minimum = (MIN_RUNTIME_MEMORY_BYTES if resource_mode(env) == "auto" and runtime_policy(env)
-               and chain_resources_ready(env) else MIN_HOST_MEMORY_BYTES)
+    staged = env.get(SCHEDULE_KEY, "auto") != "auto"
+    if staged and (env[SCHEDULE_KEY] != "staged" or resource_mode(env) != "auto" or not runtime_policy(env)):
+        raise ValueError("USDB_BOOTSTRAP_SCHEDULE must be auto or staged with automatic resource policy v2")
+    minimum = MIN_STAGED_MEMORY_BYTES if staged else MIN_HOST_MEMORY_BYTES
+    if resource_mode(env) == "auto" and runtime_policy(env) and chain_resources_ready(env):
+        minimum = MIN_RUNTIME_MEMORY_BYTES
+    elif staged and host_memory is not None:
+        minimum += external_services_budget(env)
     if host_memory is not None and host_memory < minimum:
         raise ValueError(f"USDB node requires at least {minimum // 1_000_000_000} GB of effective host memory for this resource phase")
     if env.get("ORD_STARTUP_DEFERRED", "0") not in {"0", "1"}:

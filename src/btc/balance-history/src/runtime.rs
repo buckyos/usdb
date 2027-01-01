@@ -10,22 +10,25 @@ pub async fn run_native_bootstrap(
     config: Arc<BalanceHistoryConfig>,
 ) -> Result<Option<crate::bootstrap::NativeBootstrapState>, String> {
     let shutdown = usdb_util::shutdown_signal("balance-history native bootstrap")?;
-    run_native_bootstrap_until_shutdown(config, shutdown).await
+    match run_native_bootstrap_until_shutdown(config, shutdown).await? {
+        std::ops::ControlFlow::Continue(state) => Ok(state),
+        std::ops::ControlFlow::Break(reason) => Err(reason),
+    }
 }
 
 /// Keep one registered signal subscription through bootstrap and daemon startup.
 async fn run_native_bootstrap_until_shutdown(
     config: Arc<BalanceHistoryConfig>,
     shutdown: impl std::future::Future<Output = &'static str>,
-) -> Result<Option<crate::bootstrap::NativeBootstrapState>, String> {
+) -> Result<crate::bootstrap::BootstrapOutcome, String> {
     if config.bootstrap.is_none() {
-        return Ok(None);
+        return Ok(std::ops::ControlFlow::Continue(None));
     }
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancelled.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
         let client = crate::btc::create_native_bootstrap_rpc_client(&config, stop.clone())?;
-        crate::bootstrap::prepare_native_bootstrap(config, client, &|| {
+        crate::bootstrap::prepare_cancellable(config, client, &|| {
             stop.load(std::sync::atomic::Ordering::Relaxed)
         })
     });
@@ -34,8 +37,8 @@ async fn run_native_bootstrap_until_shutdown(
         reason = shutdown => {
             info!("Native bootstrap shutdown requested: signal={reason}, waiting_for=worker");
             cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-            worker.await.map_err(|e| format!("Native bootstrap shutdown failed: {e}"))??;
-            Err("Native bootstrap cancelled before service startup".to_string())
+            let _ = worker.await.map_err(|e| format!("Native bootstrap shutdown failed: {e}"))??;
+            Ok(std::ops::ControlFlow::Break("Native bootstrap cancelled before service startup".to_string()))
         }
         result = &mut worker => result.map_err(|e| format!("Native bootstrap worker failed: {e}"))?,
     }
@@ -131,11 +134,17 @@ pub async fn run_service(
 
     let config = Arc::new(config);
 
-    if let Err(error) = run_native_bootstrap_until_shutdown(config.clone(), shutdown.as_mut()).await
-    {
-        output.eprintln(&error);
-        log_handle.shutdown();
-        std::process::exit(1);
+    match run_native_bootstrap_until_shutdown(config.clone(), shutdown.as_mut()).await {
+        Ok(std::ops::ControlFlow::Break(_)) => {
+            log_handle.shutdown();
+            return;
+        }
+        Ok(std::ops::ControlFlow::Continue(_)) => {}
+        Err(error) => {
+            output.eprintln(&error);
+            log_handle.shutdown();
+            std::process::exit(1);
+        }
     }
 
     let indexer = match BalanceHistoryIndexer::new(config.clone(), output.clone()) {

@@ -93,9 +93,10 @@ fn native_verification_file_logs_survive_restart_and_report_cancellation() {
     let cancel = work.0.join("cancel");
     logging::run_log_process(test, &cancel, "cancel");
     let failed = logging::read_logs(&cancel.join("native"));
-    assert!(failed.contains("Native balance verification failed: height=103, stage=utxos_and_balance_aggregation, last_observed_scanned=0"));
+    assert!(failed.contains("Native balance verification interrupted: height=103, stage=utxos_and_balance_aggregation, last_observed_scanned=0"));
     assert!(failed.contains("cancelled during origin scan"));
-    assert!(failed.contains("Native bootstrap failed:"));
+    assert!(!failed.contains("Native bootstrap failed:"));
+    assert!(failed.contains("Native bootstrap interrupted:"));
     assert!(!failed.contains("Native balance verification finished:"));
     assert!(!failed.contains("Native bootstrap published:"));
 }

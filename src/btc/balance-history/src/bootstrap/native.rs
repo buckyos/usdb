@@ -238,16 +238,48 @@ pub fn prepare_native_bootstrap(
     client: BTCClientRef,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<NativeBootstrapState>, String> {
+    match prepare_cancellable(config, client, cancelled)? {
+        std::ops::ControlFlow::Continue(state) => Ok(state),
+        std::ops::ControlFlow::Break(reason) => Err(reason),
+    }
+}
+
+pub(crate) type BootstrapOutcome = std::ops::ControlFlow<String, Option<NativeBootstrapState>>;
+
+/// Only cooperative exits with a matching stop request can bypass service startup.
+/// RPC, verification, storage and publication failures remain terminal errors.
+pub(crate) fn prepare_cancellable(
+    config: BalanceHistoryConfigRef,
+    client: BTCClientRef,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BootstrapOutcome, String> {
+    use std::ops::ControlFlow::{Break, Continue};
     let Some(options) = &config.bootstrap else {
-        return Ok(None);
+        return Ok(Continue(None));
     };
     options.validate(config.btc.network())?;
     if config.sync.max_sync_block_height < options.identity.origin_height {
         return Err("Native bootstrap origin exceeds configured maximum sync height".to_string());
     }
     let started = Instant::now();
-    let result = prepare(&config, options, client, cancelled);
-    result.map(Some).map_err(|error| {
+    let _lock = AssumeUtxoWorkspaceLock::acquire(&config.root_dir, true)?;
+    let mut progress = serde_json::json!({"phase":"starting"});
+    let result = prepare(&config, options, client, cancelled, &mut progress);
+    if let Err(error) = &result
+        && (error.starts_with("Native bootstrap cancelled ")
+            || error.starts_with("Native bootstrap RPC cancelled: operation="))
+        && cancelled()
+    {
+        progress["interrupted"] = true.into();
+        progress["published"] = false.into();
+        progress["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
+        write_report(&config.root_dir.join("bootstrap-progress.json"), &progress)?;
+        log_bootstrap_milestone(format_args!(
+            "Native bootstrap interrupted: progress={progress}, reason={error}"
+        ));
+        return Ok(Break(error.clone()));
+    }
+    result.map(|state| Continue(Some(state))).map_err(|error| {
         let message = format!(
             "Native bootstrap failed: root_dir={}, origin_height={}, elapsed_seconds={:.1}, error={error}",
             config.root_dir.display(),
@@ -265,13 +297,14 @@ fn prepare(
     options: &NativeBootstrapConfig,
     client: BTCClientRef,
     cancelled: &dyn Fn() -> bool,
+    progress: &mut serde_json::Value,
 ) -> Result<NativeBootstrapState, String> {
     let started = Instant::now();
     let identity = &options.identity;
     let origin = identity.origin_height;
     let base = identity.snapshot.base_height;
     let root = &config.root_dir;
-    let _lock = AssumeUtxoWorkspaceLock::acquire(root, true)?;
+    let path = root.join("bootstrap-progress.json");
     let final_db = config.db_dir().join("balance_history");
     if final_db.exists() {
         let db = BalanceHistoryDB::open_read_only(config.clone())?;
@@ -297,7 +330,7 @@ fn prepare(
     }
     let mut tip = client.get_latest_block_height()?;
     while tip < base {
-        wait_for_blocks(root, base, origin, tip, cancelled)?;
+        wait_for_blocks(root, base, origin, tip, cancelled, progress)?;
         tip = client.get_latest_block_height()?;
     }
     if client.get_block_hash(base)?.to_string() != identity.snapshot.base_hash
@@ -318,7 +351,16 @@ fn prepare(
     )?);
     let mut state = db.begin_native_bootstrap(identity)?;
     if state.phase == NativeBootstrapPhase::Importing {
+        let _warmup = crate::btc::IndexWarmup::start(
+            config,
+            tip.saturating_sub(stable_lag)
+                .min(origin)
+                .saturating_sub(base),
+        );
         let applied = state.imported_coins;
+        *progress =
+            serde_json::json!({"phase":"importing", "imported_coins":applied, "scanned_coins":0});
+        write_report(&path, progress)?;
         let mut last_report = Instant::now();
         let scan = scan_snapshot(
             &options.snapshot_file,
@@ -337,11 +379,12 @@ fn prepare(
                     #[cfg(test)]
                     super::process_fault::reach("import_committed");
                 }
+                // Prefix verification on resume must never move the durable counter backwards.
+                progress["imported_coins"] = applied.max(processed).into();
+                progress["scanned_coins"] = processed.into();
                 if last_report.elapsed().as_secs() >= 10 {
-                    write_report(
-                        &root.join("bootstrap-progress.json"),
-                        &serde_json::json!({"phase":"importing","imported_coins":processed,"elapsed_seconds":started.elapsed().as_secs_f64()}),
-                    )?;
+                    progress["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
+                    write_report(&path, progress)?;
                     last_report = Instant::now();
                 }
                 Ok(())
@@ -362,6 +405,8 @@ fn prepare(
         }
         db.resume_rollback_if_needed()?;
         current = db.get_btc_block_height()?;
+        *progress = serde_json::json!({"phase":"replaying","height":current,"target":origin});
+        write_report(&path, progress)?;
         let mut replay_config = (**config).clone();
         replay_config.sync.max_sync_block_height = origin;
         let replay_client =
@@ -418,13 +463,15 @@ fn prepare(
                 utxo_cache.clear();
                 balance_cache.clear();
                 current = ancestor;
+                progress["height"] = current.into();
+                write_report(&path, progress)?;
             }
             let available = tip.saturating_sub(stable_lag).min(origin);
             if current == origin && available >= origin {
                 break;
             }
             if available <= current {
-                wait_for_blocks(root, current, origin, tip, cancelled)?;
+                wait_for_blocks(root, current, origin, tip, cancelled, progress)?;
                 continue;
             }
             let end = current
@@ -443,22 +490,22 @@ fn prepare(
                 "Native bootstrap replay progress: height={current}, target={origin}, elapsed_seconds={:.1}",
                 started.elapsed().as_secs_f64()
             );
-            write_report(
-                &root.join("bootstrap-progress.json"),
-                &serde_json::json!({"phase":"replaying","height":current,"target":origin,"elapsed_seconds":started.elapsed().as_secs_f64()}),
-            )?;
+            *progress = serde_json::json!({"phase":"replaying","height":current,"target":origin,
+                "elapsed_seconds":started.elapsed().as_secs_f64()});
+            write_report(&path, progress)?;
         }
         drop(processor);
         drop(utxo_cache);
         drop(balance_cache);
         // Full origin scans can outlast replay; do not leave a completed replay bar visible.
-        write_report(
-            &root.join("bootstrap-progress.json"),
-            &serde_json::json!({"phase":"verifying","height":origin,"elapsed_seconds":started.elapsed().as_secs_f64()}),
-        )?;
+        *progress = serde_json::json!({"phase":"verifying","height":origin,"elapsed_seconds":started.elapsed().as_secs_f64()});
+        write_report(&path, progress)?;
         let mut journal = VerificationJournal::new(root, origin, started);
         let mut observe = |value| {
             journal.observe(value, Instant::now())?;
+            progress["verification_stage"] = value.stage.as_str().into();
+            progress["verification_scanned"] = value.scanned.into();
+            progress["verification_total"] = value.total.into();
             #[cfg(test)]
             if value.stage == super::VerificationStage::UtxosAndBalanceAggregation
                 && value.scanned > 0
@@ -487,7 +534,7 @@ fn prepare(
             if tip.saturating_sub(stable_lag) >= origin {
                 break;
             }
-            wait_for_blocks(root, origin, origin, tip, cancelled)?;
+            wait_for_blocks(root, origin, origin, tip, cancelled, progress)?;
         }
         if cancelled() {
             return Err("Native bootstrap cancelled before sealing".to_string());
@@ -584,14 +631,13 @@ fn wait_for_blocks(
     target: u32,
     tip: u32,
     cancelled: &dyn Fn() -> bool,
+    progress: &mut serde_json::Value,
 ) -> Result<(), String> {
     eprintln!(
         "Native bootstrap waiting for BTC blocks: height={current}, target={target}, btc_tip={tip}"
     );
-    write_report(
-        &root.join("bootstrap-progress.json"),
-        &serde_json::json!({"phase":"waiting_for_blocks","height":current,"target":target,"btc_tip":tip,"published":false}),
-    )?;
+    *progress = serde_json::json!({"phase":"waiting_for_blocks","height":current,"target":target,"btc_tip":tip,"published":false});
+    write_report(&root.join("bootstrap-progress.json"), progress)?;
     for _ in 0..10 {
         if cancelled() {
             return Err("Native bootstrap cancelled while waiting for BTC blocks".to_string());

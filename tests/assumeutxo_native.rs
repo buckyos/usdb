@@ -433,6 +433,14 @@ fn native_bootstrap_resumes_import_and_replay_without_publishing_partial_state()
         let saved = db.get_native_bootstrap_state().unwrap().unwrap();
         assert_eq!(saved.phase, NativeBootstrapPhase::Importing);
         assert!(saved.imported_coins > 0);
+        let journal: serde_json::Value = serde_json::from_slice(
+            &fs::read(cfg.root_dir.join("bootstrap-progress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(journal["interrupted"], true);
+        assert_eq!(journal["published"], false);
+        assert_eq!(journal["imported_coins"], saved.imported_coins);
+        assert_eq!(journal["scanned_coins"], saved.imported_coins);
         let server = rpc(staged, db);
         let readiness = server.get_readiness().unwrap();
         assert!(!readiness.query_ready);
@@ -461,8 +469,21 @@ fn native_bootstrap_resumes_import_and_replay_without_publishing_partial_state()
     {
         let staged = BalanceHistoryDB::open_read_only(staged_config(&cfg)).unwrap();
         assert_eq!(staged.get_btc_block_height().unwrap(), 102);
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&progress).unwrap()).unwrap();
+        assert_eq!(journal["interrupted"], true);
+        assert_eq!(journal["height"], 102);
+        // Display-only evidence cannot advance the actual recovery checkpoint.
+        fs::write(
+            &progress,
+            br#"{"phase":"sealed","height":103,"published":true}"#,
+        )
+        .unwrap();
     }
     prepare_native_bootstrap(cfg.clone(), chain.client_with_stable_tip(), &|| false).unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&fs::read(&progress).unwrap()).unwrap();
+    assert_eq!(journal["published"], true);
+    assert!(journal.get("interrupted").is_none());
     let db = BalanceHistoryDB::open_read_only(cfg).unwrap();
     assert_eq!(db.get_btc_block_height().unwrap(), 103);
 }

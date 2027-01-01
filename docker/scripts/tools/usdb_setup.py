@@ -68,6 +68,10 @@ def _resources(env, updates, node, *, choice, yes_no, prompt, resource_mode, bit
     caps_changed = (any(value != env.get(key, defaults[key]) for key, value in settings.items())
                     or any(value != env.get(key) for key, value in policy.items()))
     settings.update(policy)
+    schedule = (caps or {}).get("USDB_BOOTSTRAP_SCHEDULE")
+    if schedule and schedule != env.get("USDB_BOOTSTRAP_SCHEDULE", "auto"):
+        settings["USDB_BOOTSTRAP_SCHEDULE"] = schedule
+        caps_changed = True
     mint_changed = any(key in updates for key in ("USDB_MINTING_ENABLED", "ORD_MEMORY_LIMIT"))
     recalculate = mode != current or caps_changed or mint_changed
     if mode == "auto" and not recalculate:

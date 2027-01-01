@@ -94,6 +94,23 @@ node_env_value() {
   awk -F= -v key="${key}" '$1 == key { print substr($0, length($1) + 2) }' "${node_env}"
 }
 
+staged_tip_probe() {
+  # Defer on temporary readiness loss only. Never trust exit status alone.
+  local observation rc=0
+  observation="$(USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
+    "${bitcoin_runner}" progress)" || rc=$?
+  python3 "${script_dir}/node_bootstrap_schedule.py" "${rc}" <<<"${observation}"
+}
+
+wait_chain_tip() {
+  if [[ "$(node_env_value USDB_BOOTSTRAP_SCHEDULE)" == "staged" ]]; then
+    staged_tip_probe
+  else
+    USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
+      "${bitcoin_runner}" wait
+  fi
+}
+
 host_rpc_url() {
   local port_key="$1"
   local default_port="$2"
@@ -229,8 +246,12 @@ case "${action}" in
       echo "Native services require committed overlap or steady resource allocations" >&2
       exit 1
     fi
-    USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
-      "${bitcoin_runner}" bootstrap-progress >/dev/null
+    if [[ "$(node_env_value USDB_BOOTSTRAP_SCHEDULE)" == "staged" ]]; then
+      staged_tip_probe
+    else
+      USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
+        "${bitcoin_runner}" bootstrap-progress >/dev/null
+    fi
     USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
       "${bitcoin_runner}" bootstrap-prepared
     python3 "${script_dir}/node_resource_guard.py" "${node_env}" balance-history usdb-indexer
@@ -414,9 +435,7 @@ case "${action}" in
     if [[ "$(node_env_value USDB_NODE_ROLE)" == "miner" ]]; then
       python3 "${script_dir}/usdb_node.py" --node-env "${node_env}" mining validate-start
     fi
-    USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" \
-      USDB_TESTNET_NODE_ENV="${node_env}" \
-      "${bitcoin_runner}" wait
+    wait_chain_tip
     check_readiness \
       "$(host_rpc_url BH_BIND_PORT 28010)" \
       "balance-history" \
@@ -446,8 +465,7 @@ case "${action}" in
           exit 1
         fi
       done
-      USDB_TESTNET_BUNDLE_DIR="${bundle_dir}" USDB_TESTNET_NODE_ENV="${node_env}" \
-        "${bitcoin_runner}" wait
+      wait_chain_tip
       check_readiness "$(host_rpc_url BH_BIND_PORT 28010)" balance-history --require-consensus-ready
       check_readiness "$(host_rpc_url USDB_INDEXER_BIND_PORT 28020)" usdb-indexer --require-consensus-ready
       python3 "${script_dir}/node_resource_guard.py" "${node_env}" usdb-chain usdb-control-plane

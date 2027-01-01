@@ -50,6 +50,10 @@ impl BTCClient for BTCRpcClient {
         self.get_block_hash(block_height)
     }
 
+    fn get_block_hashes(&self, start: u32, end: u32) -> Result<Vec<BlockHash>, String> {
+        self.get_block_hashes(start, end)
+    }
+
     fn get_block_by_hash(&self, block_hash: &BlockHash) -> Result<Block, String> {
         self.get_block_by_hash(block_hash)
     }

@@ -17,7 +17,7 @@ pub fn serve(
     mut intercept: impl FnMut(&Value, &[u8]) -> Option<(u16, Value)> + Send + 'static,
 ) -> RpcServer {
     let progress = root.join("bootstrap-progress.json");
-    RpcServer::new(move |request| {
+    let mut respond = move |request: Value| {
         let journal = std::fs::read(&progress).unwrap_or_default();
         if let Some(reply) = intercept(&request, &journal) {
             return reply;
@@ -44,5 +44,20 @@ pub fn serve(
             200,
             json!({"id":request["id"], "result":result, "error":null}),
         )
+    };
+    RpcServer::new(move |request| {
+        if let Value::Array(batch) = request {
+            let mut replies = Vec::new();
+            for item in batch.into_iter().rev() {
+                let (status, reply) = respond(item);
+                if status != 200 {
+                    return (status, reply);
+                }
+                replies.push(reply);
+            }
+            (200, Value::Array(replies))
+        } else {
+            respond(request)
+        }
     })
 }

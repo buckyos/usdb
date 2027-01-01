@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 const MAX_BLOCK_BYTES: u32 = 4_000_000;
 const SCAN_RECORD_BUDGET: usize = 4096;
 const TAIL_RECHECK_SECONDS: u64 = 30;
+// Bound each file even if a writer continuously appends or replaces it.
+const MAX_FILE_SCAN_BATCHES: usize = 384;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Location {
@@ -119,9 +121,7 @@ impl CanonicalBlockIndex {
         self.blocks.join(format!("blk{index:05}.dat"))
     }
 
-    /// Reconsider every file independently, including the newest and noncontiguous file numbers.
-    /// A bounded header scan avoids reading all historical block bodies before serving a batch.
-    pub(super) fn refresh(&self, cancelled: &dyn Fn() -> bool) -> Result<usize, String> {
+    fn files(&self) -> Result<Vec<u32>, String> {
         if read_xor_key(&self.blocks)? != self.xor {
             return Err("Local block XOR identity changed; reopen the derived index".to_string());
         }
@@ -142,8 +142,41 @@ impl CanonicalBlockIndex {
         }
         // Recent files are more likely to contain post-snapshot blocks. No file is marked sealed.
         files.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(files)
+    }
+
+    /// Walk the current directory once during import. Avoid restarting at the newest
+    /// file every 4096 records while background validation is growing new files.
+    pub(super) fn warm(&self, cancelled: &dyn Fn() -> bool) -> Result<usize, String> {
+        let mut total = 0;
+        for index in self.files()? {
+            for _ in 0..MAX_FILE_SCAN_BATCHES {
+                if cancelled() {
+                    return Ok(total);
+                }
+                match self.scan_file(index, SCAN_RECORD_BUDGET, cancelled) {
+                    Ok(n) => {
+                        total += n;
+                        if n < SCAN_RECORD_BUDGET {
+                            break;
+                        }
+                    }
+                    Err(_) if cancelled() => return Ok(total),
+                    Err(e) => {
+                        log::warn!("Local block warmup deferred: file={index}, error={e}");
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Reconsider files independently on a miss. A bounded header scan avoids
+    /// reading all historical block bodies before serving a batch.
+    pub(super) fn refresh(&self, cancelled: &dyn Fn() -> bool) -> Result<usize, String> {
         let mut count = 0;
-        for index in files {
+        for index in self.files()? {
             if cancelled() {
                 return Err("Local block indexing cancelled".to_string());
             }
@@ -266,8 +299,36 @@ impl CanonicalBlockIndex {
         Ok(count)
     }
 
+    /// A hit only skips physical discovery. The payload is still checked on every read.
+    pub(super) fn covers(&self, hashes: &[BlockHash]) -> Result<bool, String> {
+        if read_xor_key(&self.blocks)? != self.xor {
+            return Err("Local block XOR identity changed; reopen the derived index".to_string());
+        }
+        for hash in hashes {
+            if self
+                .db
+                .get_pinned(block_key(hash))
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Revalidate the entire payload on every read; a physical location is not a trust decision.
     pub(super) fn block(&self, hash: &BlockHash) -> Result<Option<Block>, String> {
+        let result = self.read_candidate(hash);
+        if result.is_err() {
+            // A displaced or corrupt location must not suppress discovery forever.
+            // This cache is disposable. RPC still validates the requested block.
+            let _ = self.db.delete(block_key(hash));
+        }
+        result
+    }
+
+    fn read_candidate(&self, hash: &BlockHash) -> Result<Option<Block>, String> {
         let Some(bytes) = self.db.get(block_key(hash)).map_err(|e| e.to_string())? else {
             return Ok(None);
         };

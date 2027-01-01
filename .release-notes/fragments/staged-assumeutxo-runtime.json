@@ -1,0 +1,18 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "staged-assumeutxo-runtime",
+  "type": "added",
+  "scopes": ["node-runtime", "deployment", "bitcoin", "balance-history"],
+  "summary": "Opt in to staged native bootstrap on a 24 GB net memory budget",
+  "details": [
+    "Automatic native full-state nodes without Ord, txindex or tracing can use --bootstrap-schedule staged. Standard bootstrap keeps its 32 GB requirement and existing nodes retain their schedule.",
+    "Wait for a stable Bitcoin foreground tip for 60 seconds, verify budget adoption and restart the observation window after a handoff. Consensus and historical validation gates still apply.",
+    "Balance History warms its disposable block index during native import, batches canonical hash reads and independently verifies payloads, ancestry and batch endpoints.",
+    "The service records cooperative interruptions and resumes from verified database checkpoints. Import progress distinguishes scanned and committed coins."
+  ],
+  "operator_actions": [
+    "Use usdb-node resources --bootstrap-schedule staged --host-memory-gb 24 to preview. Select staged explicitly at setup or with set-resource-policy --mode auto --bootstrap-schedule staged after a full stop."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": []
+}

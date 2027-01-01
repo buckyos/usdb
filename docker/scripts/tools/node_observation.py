@@ -92,6 +92,10 @@ def bootstrap_progress(value) -> dict:
         return {}
     result = {"phase": value["phase"], **{key: quantity(value.get(key)) for key in (
         "updated_at_ms", "imported_coins", "height", "target")}}
+    if value.get("interrupted") is True:
+        result["interrupted"] = True
+    if value["phase"] == "importing" and quantity(value.get("scanned_coins")) is not None:
+        result["scanned_coins"] = quantity(value["scanned_coins"])
     if value["phase"] == "verifying" and value.get("verification_stage") in (
             "utxos_and_balance_aggregation", "origin_utxos", "origin_balances", "aggregate_utxos", "compare_balances"):
         result["verification_stage"] = value["verification_stage"]
