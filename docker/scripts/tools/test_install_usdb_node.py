@@ -120,6 +120,33 @@ class InstallUsdbNodeTests(unittest.TestCase):
                 self.assertIn("sudo -iu usdb", result.stdout)
                 self.assertIn(str(operator / ".config/usdb"), result.stdout)
 
+    def test_monitor_journal_option_rejects_unmanaged_and_invalid_values(self):
+        for option in ("enable", "disable", "adm", ""):
+            result = self.install("--monitor-journal", option)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--monitor-journal", result.stderr)
+            self.assertNotIn("Downloading", result.stderr)
+            self.assertFalse(self.install_root.exists())
+
+    def test_monitor_setting_is_forwarded_only_to_verified_preparation(self):
+        archive = self.assets / f"{RELEASE_ID}-node-kit.tar.gz"
+        manifest = self.assets / "usdb-release-manifest.json"
+        # Replace the account boundary. Keep the installer parser and verification intact.
+        script = INSTALLER.read_text().replace('helper="$kit/docker/scripts/tools/node_operator.py"',
+                                               'helper="$HOME/operator.py"')
+        (self.home / "operator.py").write_text(
+            'import sys\nif sys.argv[3]=="select": print("usdb")\n'
+            'else: print(*sys.argv[1:]); sys.exit(42)\n')
+        for args, expected in (([], "preserve"), (["--monitor-journal", "enable"], "enable"),
+                               (["--monitor-journal", "disable"], "disable")):
+            result = subprocess.run(["bash", "-c", script, "installer", *args, "--release-id", RELEASE_ID,
+                                     "--release-base-url", self.assets.as_uri(),
+                                     "--expected-node-kit-sha256", hashlib.sha256(archive.read_bytes()).hexdigest(),
+                                     "--expected-manifest-sha256", hashlib.sha256(manifest.read_bytes()).hexdigest()],
+                                    env={**os.environ, "HOME": str(self.home)}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertIn(f"{RELEASE_ID} no prepare {expected}", result.stdout)
+
     def test_unbound_entrypoint_never_runs_dedicated_provisioning(self):
         result = subprocess.run(["bash", str(INSTALLER), "--release-id", RELEASE_ID,
                                  "--release-base-url", self.assets.as_uri(), "--yes-prepare-usdb"],

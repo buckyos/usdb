@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -20,23 +21,74 @@ PATTERNS = {
 MATCH = "|".join(PATTERNS.values())
 
 
-def read_kernel_records(at):
-    """Keep output and execution bounded. No sudo, host writes or raw-log export."""
-    args = ["journalctl", "--kernel", "--boot", "--no-pager", "--output=json",
-            "--since", "@" + str(max(0, at - WINDOW_MS) // 1000),
-            "--grep", MATCH, "--case-sensitive=no", "--lines", str(MAX_RECORDS)]
+ACTIONS = {
+    "JOURNAL_UNSUPPORTED": "Check the installed journalctl version and supported options",
+    "JOURNAL_PERMISSION": "Check system journal access for the monitor service account",
+    "JOURNAL_TIMEOUT": "Check journal latency and host load",
+    "JOURNAL_MISSING": "Install journalctl or check the monitor service PATH",
+    "JOURNAL_INCOMPLETE": "Check current-boot kernel log visibility, retention and journal integrity",
+    "JOURNAL_OUTPUT_LIMIT": "Inspect high-volume kernel errors locally and check journal record sizes",
+    "JOURNAL_UNAVAILABLE": "Check the system journal and monitor service",
+}
+
+
+class JournalError(ValueError):
+    """Only a fixed code can cross the raw journal boundary."""
+
+
+def _query(options, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("journalctl", 3)
+    args = ["journalctl", "--system", "-k", "--boot", "--no-pager", "--output=json", *options]
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=3)
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
+                                env=dict(os.environ, LC_ALL="C"), timeout=remaining)
+        errors.seek(0)
+        warning = errors.read(4096).lower()
+        if warning:
+            if any(term in warning for term in (b"unrecognized option", b"unknown option", b"invalid option")):
+                raise JournalError("JOURNAL_UNSUPPORTED")
+            if any(term in warning for term in (b"permission denied", b"insufficient permissions",
+                                                 b"access denied", b"not seeing messages")):
+                raise JournalError("JOURNAL_PERMISSION")
+            raise JournalError("JOURNAL_INCOMPLETE")
         output.seek(0)
         body = output.read(MAX_OUTPUT + 1)
-        errors.seek(0)
-        # journalctl may return success with a permission warning and partial logs.
-        # An empty partial journal must never be interpreted as a healthy disk.
-        if errors.read(1) or result.returncode not in (0, 1):
-            raise ValueError("kernel journal unavailable or incomplete")
     if len(body) > MAX_OUTPUT:
-        raise ValueError("kernel journal output exceeded limit")
+        raise JournalError("JOURNAL_OUTPUT_LIMIT")
+    if result.returncode and (result.returncode != 1 or body):
+        raise JournalError("JOURNAL_INCOMPLETE")
     return body.decode("utf-8").splitlines()
+
+
+def read_kernel_records(at):
+    """Distinguish no matches from an invisible kernel journal within one deadline."""
+    deadline = time.monotonic() + 3
+    lines = _query(["--since", "@" + str(max(0, at - WINDOW_MS) // 1000),
+                    "--grep", MATCH, "--case-sensitive=no", "--lines", str(MAX_RECORDS)], deadline)
+    if not lines:
+        # A restricted account can see an empty journal without a warning. Prove
+        # visibility independently of the error filter without reading messages.
+        proof = _query(["--output-fields=_TRANSPORT", "--lines", "1"], deadline)
+        row = json.loads(proof[0]) if len(proof) == 1 else None
+        if not isinstance(row, dict) or row.get("_TRANSPORT") != "kernel":
+            raise JournalError("JOURNAL_INCOMPLETE")
+    return lines
+
+
+def _failure_code(error):
+    if isinstance(error, JournalError):
+        return str(error) if str(error) in ACTIONS else "JOURNAL_UNAVAILABLE"
+    if isinstance(error, FileNotFoundError):
+        return "JOURNAL_MISSING"
+    if isinstance(error, PermissionError):
+        return "JOURNAL_PERMISSION"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "JOURNAL_TIMEOUT"
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return "JOURNAL_INCOMPLETE"
+    return "JOURNAL_UNAVAILABLE"
 
 
 def summarize(lines, at):
@@ -49,7 +101,10 @@ def summarize(lines, at):
         message = row.get("MESSAGE")
         if not isinstance(message, str):
             raise ValueError("invalid kernel message")
-        timestamp = int(row["__REALTIME_TIMESTAMP"]) // 1000
+        raw_time = row["__REALTIME_TIMESTAMP"]
+        if not isinstance(raw_time, str) or not re.fullmatch(r"[0-9]{1,20}", raw_time):
+            raise ValueError("invalid kernel timestamp")
+        timestamp = int(raw_time) // 1000
         if not at - WINDOW_MS <= timestamp <= at:
             continue
         for code, pattern in PATTERNS.items():
@@ -75,9 +130,10 @@ class Collector:
         at = time.time_ns() // 1_000_000
         try:
             self.value = summarize(read_kernel_records(at), at)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            code = _failure_code(error)
             self.value = dict(status="unavailable", at_ms=at, errors=[],
-                              reason="Kernel journal access failed, timed out, or returned incomplete evidence")
+                              reason_code=code, reason="Kernel journal observation unavailable", action=ACTIONS[code])
         self.sampled = tick
         return self.value
 
@@ -92,8 +148,14 @@ def evaluate(store, sample, at, settings):
     known = fresh and sample.get("status") == "available"
     value = sample if fresh else dict(status="stale" if sampled else "not_started", errors=[])
     store.put("disk_health", value)
+    code = value.get("reason_code")
+    evidence = {"status": value["status"]}
+    if not known:
+        if not isinstance(code, str) or code not in ACTIONS:
+            code = "JOURNAL_UNAVAILABLE"
+        evidence.update(reason_code=code, action=ACTIONS[code])
     store.condition("disk-health-observation", "host", "DISK_HEALTH_UNAVAILABLE", not known if sampled else None,
-                    at, evidence={"status": value["status"], "action": "Check kernel journal access for the monitor account"},
+                    at, evidence=evidence,
                     warning_ms=settings["warning_after_secs"] * 1000,
                     critical_ms=settings["critical_after_secs"] * 1000,
                     recovery_ms=settings["recovery_after_secs"] * 1000)

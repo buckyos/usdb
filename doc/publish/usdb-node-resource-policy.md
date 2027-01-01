@@ -208,6 +208,5 @@ usdb-node up
 `status --watch` 区分 `CATCHUP`、具体 runtime budget、容器上限和资源切换等待，资源历史记录策略版本、phase、runtime budget
 以及实际额度。停止 controller 会暂停自动资源管理，已运行容器继续运行；重新 `up` 可恢复。
 
-发布前仍需使用可维护的测试节点验证 16/20 GiB VM 的冷启动、持续追块/出块、Ord 可选路径、
-实际峰值内存和一次正常降档。当前本地回归覆盖预算、真实 shell 编排与模拟容器故障续接，
-不能替代 Docker/PVE 上的运行验收。
+[缩容与磁盘监控联合验收](usdb-node-recovery-monitor-acceptance.md)覆盖 22000 MiB 降至 17408 MiB 后 Docker 先恢复的场景，
+包括完整停机、追块、切换到稳态和区块连续性。16/20 GiB 的独立容量边界、长时间出块、Ord 可选路径及峰值内存仍需分别验证。

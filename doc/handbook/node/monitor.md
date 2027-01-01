@@ -233,10 +233,32 @@ usdb-node monitor events --service host --json
 sudo journalctl -k -b --since '24 hours ago'
 ```
 
-采样不自动提权。monitor 账号无权读系统日志、journal 不可用、输出异常或超时时，显示
-`unavailable` / `DISK_HEALTH_UNAVAILABLE`；采样过期显示 `stale`，这些情况不会清除已发现的磁盘错误。
-运维可按主机权限策略授予 monitor 账号系统日志读取权限（常见为 `systemd-journal` 组），然后重启对应
-monitor 服务使新组生效；此权限覆盖系统日志，部署脚本不会自动授予。
+采样不自动提权。监控使用 `journalctl --system -k --boot`。筛选结果为空时，再读取本次启动内一条内核记录的来源字段，确认日志对该进程可见。两次查询共用 3 秒时限。退出码 1 且无输出需要通过可见性检查，任何 stderr、部分输出或证据不足均不能作为无错误的依据。
+
+`usdb-node monitor status --json` 中的 `disk_health` 与节点就绪状态独立。采集不可用时报告 `unavailable`，达到告警阈值后触发 `DISK_HEALTH_UNAVAILABLE`。采样超过 180 秒显示 `stale`。缺失或过期的证据不会解除已触发的 `DISK_KERNEL_ERRORS`。
+
+| `reason_code` | 建议检查 |
+| --- | --- |
+| `JOURNAL_UNSUPPORTED` | 核对已安装工具包和 journalctl 版本，重启仍在运行旧代码的监控服务 |
+| `JOURNAL_PERMISSION` | 核对监控进程的实际组和系统日志读取权限 |
+| `JOURNAL_TIMEOUT` | 检查主机负载、日志量和查询耗时 |
+| `JOURNAL_MISSING` | 检查 journalctl 是否安装及服务 PATH |
+| `JOURNAL_INCOMPLETE` | 核对当前启动的日志留存、可见性和记录格式 |
+| `JOURNAL_OUTPUT_LIMIT` | 查询结果超过 512 KiB，尽快在主机上检查错误频率和记录大小 |
+| `JOURNAL_UNAVAILABLE` | 检查日志服务和监控进程 |
+
+### 监控服务的日志权限
+
+已有读权限的节点只需在升级后重启监控服务。遇到权限不足时，管理员可以在支持该选项的标准发布安装命令末尾追加 `--monitor-journal enable`。**这会让该网络的监控进程及其子进程读取整个系统日志，范围包括其他服务的日志**。请先确认符合主机访问策略。安装器仅设置监控单元的 `SupplementaryGroups=systemd-journal`，不修改登录账号组、bootstrap 或业务容器。新装默认不授予，覆盖安装不传参数会保留已有选择。`--monitor-journal disable` 移除该单元附加组，账号已有的权限不受影响。手动部署和自定义单元需自行管理权限。
+
+安装器不会自动启停服务。以下以 v1 测试网为例，已运行的监控由管理员重启后，使用节点账号核对状态。停用中的监控无需启动。
+
+```bash
+sudo systemctl try-restart usdb-node-monitor-usdb-testnet-v1.service
+sudo -iu usdb /home/usdb/.local/bin/usdb-node monitor status
+```
+
+以实际服务的采样结果为准。登录 shell 的组列表不会体现服务附加组。默认每分钟刷新一次，连续有效样本达到恢复窗口（默认 60 秒）后告警自动解除。
 
 告警恢复只表示连续成功采样中，当前启动的最近 24 小时窗口已无匹配错误，**不代表硬件已修复**。
 日志轮转、主机重启或日志未持久化会限制可见历史，已有事件记录继续保留；计数达上限时标记 `truncated`。

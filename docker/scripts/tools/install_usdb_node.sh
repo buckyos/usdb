@@ -6,6 +6,7 @@ usage() {
 Usage: install_usdb_node.sh --release-id <usdb-testnet-vN-rN> [options]
 
 Options:
+  --monitor-journal MODE     enable or disable full journal access for the dedicated monitor only (default preserve)
   --operator current         Keep a manual or nonstandard installation under this account
   --yes-prepare-usdb         Approve dedicated host preparation without a prompt
   --repository <owner/name>  GitHub repository (default: buckyos/usdb)
@@ -35,6 +36,7 @@ log() {
 }
 
 operator=auto
+monitor_journal=preserve
 approved=no
 release_id=""
 repository="buckyos/usdb"
@@ -49,6 +51,11 @@ while [[ $# -gt 0 ]]; do
     --operator)
       [[ "${2:-}" == current ]] || { echo "Expected --operator current" >&2; exit 1; }
       operator=current
+      shift 2
+      ;;
+    --monitor-journal)
+      [[ "${2:-}" == enable || "${2:-}" == disable ]] || { echo "Expected --monitor-journal enable or disable" >&2; exit 1; }
+      monitor_journal="$2"
       shift 2
       ;;
     --yes-prepare-usdb)
@@ -111,6 +118,13 @@ for expected_digest in "$expected_manifest_sha256" "$expected_node_kit_sha256"; 
     exit 1
   }
 done
+require_managed_monitor() {
+  if [[ "$operator" == current && "$monitor_journal" != preserve ]]; then
+    echo "--monitor-journal requires dedicated managed services" >&2
+    exit 1
+  fi
+}
+require_managed_monitor
 if [[ "$operator" == auto && ( -z "$expected_node_kit_sha256" || -z "$expected_manifest_sha256" ) ]]; then
   echo "Dedicated installation requires the release-bound installer. Use --operator current for manual installation." >&2
   exit 1
@@ -296,6 +310,7 @@ log "[5/5] Installing verified node kit and launcher"
 helper="$kit/docker/scripts/tools/node_operator.py"
 if [[ "$operator" == auto ]]; then
   operator="$(python3 -IB "$helper" "$release_id" "$approved" select)"
+  require_managed_monitor
 fi
 if [[ "$operator" == current ]]; then
   log "Keeping current operator $(id -un) (HOME=$HOME)."
@@ -305,7 +320,10 @@ fi
 [[ "$operator" == usdb ]] || { echo "Unknown USDB operator" >&2; exit 1; }
 
 # Run host preparation from the freshly verified kit, never an existing launcher.
-python3 -IB "$helper" "$release_id" "$approved" prepare
+python3 -IB "$helper" "$release_id" "$approved" prepare "$monitor_journal"
+if [[ "$monitor_journal" != preserve ]]; then
+  log "Monitor journal setting: $monitor_journal. After installation, apply it to a running monitor with sudo systemctl try-restart usdb-node-monitor-${release_id%-r*}.service"
+fi
 if [[ "$(id -un)" == usdb ]]; then
   publish_kit
   exit 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import grp
 import os
 from pathlib import Path
 import pwd
@@ -19,6 +20,7 @@ TOOLS = Path(__file__).resolve().parent
 OPERATOR = "usdb"
 DEFAULT_HOME = Path("/home/usdb")
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+JOURNAL_LINE = "SupplementaryGroups=systemd-journal\n"
 
 
 def configured(home: Path) -> bool:
@@ -105,7 +107,13 @@ def require_operator(layout, controller):
                          "Use sudo -iu usdb and verify configuration ownership.")
 
 
-def templates(home, release):
+def monitor_journal(path):
+    """Only carry forward an explicit choice in a dedicated service."""
+    return (managed(path) and path.stat().st_size <= 65536
+            and ("\nUser=usdb\n" + JOURNAL_LINE) in path.read_text())
+
+
+def templates(home, release, journal="preserve"):
     """Render exactly the same units as setup. No node configuration is created here."""
     import node_monitor
     import usdb_node as node
@@ -113,14 +121,17 @@ def templates(home, release):
     layout = SimpleNamespace(bundle_id=bundle, release_id=release, node_env=home / ".config/usdb" / bundle / "node.env")
     context = node.ControllerInstallContext(launcher=home / ".local/bin/usdb-node",
         docker_launcher=Path("/usr/bin/docker"), service_user=OPERATOR, home=home)
+    if journal not in ("preserve", "enable", "disable"):
+        raise ValueError("Expected --monitor-journal enable or disable")
+    enabled = monitor_journal(UNIT_DIR / node_monitor.unit_name(layout)) if journal == "preserve" else journal == "enable"
     return {
         node.controller_unit_name(layout): MARKER + node.render_controller_unit(layout, **vars(context)),
-        node_monitor.unit_name(layout): MARKER + node_monitor.render_unit(layout, node, context),
+        node_monitor.unit_name(layout): MARKER + node_monitor.render_unit(layout, node, context, journal=enabled),
     }
 
 
 def changes(directory, expected):
-    """Only migrate a known mount ordering change or a managed monitor release stamp."""
+    """Only migrate known mount ordering, monitor release and journal options."""
     updates = {}
     for name, content in expected.items():
         path = directory / name
@@ -133,14 +144,18 @@ def changes(directory, expected):
             stamp = rf'(?m)^Environment="USDB_NODE_MONITOR_RELEASE={BUNDLE}-r[0-9]+"$'
             old_bootstrap = (name.startswith("usdb-node-bootstrap-") and
                              previous == content.replace(" docker.service local-fs.target remote-fs.target\n", " docker.service\n"))
-            if not old_bootstrap and (not name.startswith("usdb-node-monitor-") or
-                                      re.sub(stamp, "", content) != re.sub(stamp, "", previous)):
+            old_monitor = False
+            if name.startswith("usdb-node-monitor-"):
+                base = re.sub(stamp, "", content).replace(JOURNAL_LINE, "")
+                opted_in = base.replace("\nUser=usdb\n", "\nUser=usdb\n" + JOURNAL_LINE)
+                old_monitor = re.sub(stamp, "", previous) in (base, opted_in)
+            if not old_bootstrap and not old_monitor:
                 raise ValueError(f"Refusing to replace customized service {path}")
         updates[path] = content
     return updates
 
 
-def prepare(account, release, approved):
+def prepare(account, release, approved, journal="preserve"):
     """Run as an administrator, from a private verified kit outside the operator home."""
     import node_background_services as background
     import node_firewall as policy
@@ -151,7 +166,17 @@ def prepare(account, release, approved):
     for program in ("/usr/bin/sudo", "/usr/sbin/visudo", "/usr/sbin/runuser"):
         if not os.access(program, os.X_OK):
             raise ValueError(f"Install the host prerequisite {program} before continuing")
-    expected = templates(home, release)
+    expected = templates(home, release, journal)
+    if journal == "enable":
+        try:
+            grp.getgrnam("systemd-journal")
+        except KeyError:
+            raise ValueError("Missing systemd-journal group, cannot enable monitor journal access") from None
+        if not os.access("/usr/bin/journalctl", os.X_OK):
+            raise ValueError("Missing /usr/bin/journalctl, cannot enable monitor journal access")
+        print("The monitor service and its child processes will be able to read the full system journal.")
+    elif journal == "disable":
+        print("Remove the monitor service supplementary journal group. Account groups will not change.")
     updates = changes(UNIT_DIR, expected)
     for name in expected:
         path = UNIT_DIR / name
@@ -209,7 +234,7 @@ def prepare(account, release, approved):
                              "Check sudoers.d inclusion and site policy before setup.")
 
 
-def main(release, approved, admin):
+def main(release, approved, admin, journal="preserve"):
     caller = pwd.getpwuid(os.geteuid())
     units = ownership(UNIT_DIR)
     if not admin and select(caller, Path.home(), units) != OPERATOR:
@@ -229,14 +254,18 @@ def main(release, approved, admin):
             raise ValueError("Refusing a privileged usdb account")
         target = [marked for name, (_, marked) in units.items() if UNIT.fullmatch(name)[1] == release.rsplit("-r", 1)[0]]
         if target and not any(target):
+            if journal != "preserve":
+                raise ValueError("--monitor-journal requires dedicated managed services")
             return  # Existing system units, including customized legacy policies, remain untouched.
         home = Path(account.pw_dir)
         if target and not all(target):
             raise ValueError("Mixed managed and legacy USDB services. Review before continuing.")
         if caller.pw_name == OPERATOR or os.geteuid() == 0:
             if not target and configured(home) and not any(marked for _, marked in units.values()):
+                if journal != "preserve":
+                    raise ValueError("--monitor-journal requires dedicated managed services")
                 return  # Preserve an existing foreground or manually managed deployment.
-            if caller.pw_name == OPERATOR and target and not changes(UNIT_DIR, templates(home, release)):
+            if caller.pw_name == OPERATOR and target and not changes(UNIT_DIR, templates(home, release, journal)):
                 return
     if caller.pw_name == OPERATOR:
         raise ValueError("Run the release installer from an administrator login to prepare dedicated services.")
@@ -244,21 +273,24 @@ def main(release, approved, admin):
         print("Administrator access is needed to inspect or prepare the usdb host. "
               "Account and permission changes require confirmation.", flush=True)
         subprocess.run(["/usr/bin/sudo", "-H", "--", "/usr/bin/env", "-i", "PATH=" + SYSTEM_PATH,
-                        "HOME=/root", "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), release, approved, "admin"],
+                        "HOME=/root", "/usr/bin/python3", "-IB", str(Path(__file__).resolve()), release, approved, "admin", journal],
                        check=True, cwd="/")
     else:
         os.environ.clear()
         os.environ.update(PATH=SYSTEM_PATH, HOME="/root", LC_ALL="C.UTF-8")
-        prepare(account, release, approved == "yes")
+        prepare(account, release, approved == "yes", journal)
 
 
 if __name__ == "__main__":
     sys.path.insert(0, str(TOOLS))
     try:
-        release, approved, mode = sys.argv[1:]
+        release, approved, mode, *options = sys.argv[1:]
+        if len(options) > 1 or mode not in {"select", "prepare", "admin"}:
+            raise ValueError("Invalid installer arguments")
+        journal = options[0] if options else "preserve"
         if mode == "select":
             print(select(pwd.getpwuid(os.geteuid()), Path.home(), ownership(UNIT_DIR)))
         else:
-            main(release, approved, mode == "admin")
+            main(release, approved, mode == "admin", journal)
     except (OSError, ValueError, subprocess.CalledProcessError, EOFError) as error:
         sys.exit(f"USDB operator preparation failed: {error}")

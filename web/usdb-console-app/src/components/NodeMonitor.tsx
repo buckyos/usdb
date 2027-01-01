@@ -7,6 +7,16 @@ import { useI18n } from '../i18n/provider'
 import type { MonitorSnapshot } from '../lib/types'
 import { componentTitle, monitorValue, progressCounter, serviceTitle } from '../lib/monitoring'
 
+const journalActions: Record<string, [string, string]> = {
+  JOURNAL_PERMISSION: ['检查监控服务的系统日志读取权限', 'Check system journal access for the monitor service'],
+  JOURNAL_TIMEOUT: ['检查日志查询耗时和主机负载', 'Check journal latency and host load'],
+  JOURNAL_UNSUPPORTED: ['核对 journalctl 版本与参数', 'Check the journalctl version and flags'],
+  JOURNAL_MISSING: ['检查监控服务能否找到 journalctl', 'Check the monitor service PATH for journalctl'],
+  JOURNAL_INCOMPLETE: ['检查本次启动的内核日志是否完整可读', 'Check current-boot journal visibility and retention'],
+  JOURNAL_OUTPUT_LIMIT: ['输出超限，请检查主机内核错误', 'Output limit reached. Inspect kernel errors locally'],
+  JOURNAL_UNAVAILABLE: ['检查系统日志和监控服务', 'Check the system journal and monitor service'],
+}
+
 /** The host's readiness model is authoritative; RPC connectivity is shown separately. */
 export function NodeMonitor({ snapshot }: { snapshot?: MonitorSnapshot }) {
   const { locale, t } = useI18n()
@@ -21,6 +31,11 @@ export function NodeMonitor({ snapshot }: { snapshot?: MonitorSnapshot }) {
     return () => window.clearInterval(timer)
   }, [snapshot])
   const fresh = snapshot?.status === 'available' && age <= 120000
+  const disk = core?.disk_health
+  const diskAge = age + (report?.observed_at_ms ?? 0) - (disk?.at_ms ?? 0)
+  const diskFresh = fresh && diskAge >= 0 && diskAge <= 180000 && disk?.at_ms
+  const reason = disk?.reason_code && Object.prototype.hasOwnProperty.call(journalActions, disk.reason_code)
+    ? disk.reason_code : 'JOURNAL_UNAVAILABLE'
   const show = (value: unknown) => value === undefined || value === null ? '—' : String(value)
   const freshness = snapshot?.status === 'available' && !fresh ? 'stale' : snapshot?.status ?? 'loading'
   const statusNames: Record<string, string> = zh
@@ -38,6 +53,16 @@ export function NodeMonitor({ snapshot }: { snapshot?: MonitorSnapshot }) {
 
         {core.state === 'disabled' && <p>{zh ? '监控已按节点配置关闭，历史记录保留。需要启用时在节点终端配置 monitor，再执行 up。' : 'Monitoring is disabled by node configuration; history is retained. Configure monitor on the node, then run up to enable it.'}</p>}
         {core.storage === 'unavailable' && <p role="alert">{zh ? '事件持久化未确认正常，请检查 monitor status 和服务日志。' : 'Event persistence is not confirmed healthy. Inspect monitor status and its journal.'}</p>}
+        {disk && <p className="break-words">
+          <strong>{zh ? '磁盘内核日志' : 'Kernel storage log'}</strong>{' · '}
+          {!diskFresh ? (zh ? '暂无有效采样' : 'No current sample')
+            : disk.status === 'unavailable' ? <>{journalActions[reason][zh ? 0 : 1]} · <code>{reason}</code></>
+            : disk.status !== 'available' || !Array.isArray(disk.errors) ? (zh ? '暂无有效采样' : 'No current sample')
+            : <>{zh ? '本次启动，最近 24 小时' : 'Current boot, last 24h'} · {disk.errors.length
+              ? disk.errors.map(entry => entry.code + ' × ' + entry.count).join(' · ')
+              : (zh ? '未发现匹配错误' : 'No matching errors')}
+              {disk.truncated && (zh ? '（已达采样上限）' : ' (sample limit reached)')}</>}
+        </p>}
         {!!core.alerts.length && <div className="grid gap-2">
           <strong>{zh ? '已记录的活动告警' : 'Recorded active alerts'}</strong>
           {core.alerts.map(alert => <div key={alert.alert_id} className="rounded border border-[color:var(--cp-border)] p-3">

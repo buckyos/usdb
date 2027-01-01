@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import threading
 import contextlib
@@ -49,15 +50,26 @@ class DiskHealthTests(unittest.TestCase):
             read.side_effect = PermissionError()
             self.assertEqual(reader.sample()["status"], "unavailable")
             self.assertEqual(read.call_count, 2)
-        for error in (FileNotFoundError(), subprocess.TimeoutExpired("journalctl", 3), ValueError()):
+        for error, reason in ((FileNotFoundError(), "JOURNAL_MISSING"),
+                              (subprocess.TimeoutExpired("journalctl", 3), "JOURNAL_TIMEOUT"),
+                              (ValueError(), "JOURNAL_INCOMPLETE"),
+                              (disk.JournalError("PRIVATE"), "JOURNAL_UNAVAILABLE")):
             with mock.patch.object(disk, "read_kernel_records", side_effect=error):
-                self.assertEqual(disk.Collector().sample()["status"], "unavailable")
+                self.assertEqual(disk.Collector().sample()["reason_code"], reason)
 
     def test_reader_bounds_execution_and_handles_empty_match_permission_and_large_output(self):
         def run(args, **kwargs):
             self.assertEqual(args[0], "journalctl")
             self.assertIn("--boot", args)
-            self.assertEqual(kwargs["timeout"], 3)
+            self.assertIn("-k", args)
+            self.assertIn("--system", args)
+            self.assertNotIn("--kernel", args)
+            self.assertTrue(0 < kwargs["timeout"] <= 3)
+            if "--grep" not in args:
+                self.assertIn("--output-fields=_TRANSPORT", args)
+                kwargs["stdout"].write(b'{"_TRANSPORT":"kernel"}')
+                return subprocess.CompletedProcess(args, 0)
+            self.assertIn(disk.MATCH, args)
             return subprocess.CompletedProcess(args, 1)
         with mock.patch.object(disk.subprocess, "run", side_effect=run):
             self.assertEqual(disk.read_kernel_records(BASE), [])
@@ -71,6 +83,76 @@ class DiskHealthTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0)
         with mock.patch.object(disk.subprocess, "run", side_effect=large), self.assertRaises(ValueError):
             disk.read_kernel_records(BASE)
+
+    def test_classifies_journal_failures_without_exposing_stderr_or_partial_data(self):
+        for rc, warning, body, code in (
+            (1, b"unrecognized option --kernel PRIVATE", b"", "JOURNAL_UNSUPPORTED"),
+            (0, b"Hint: You are currently not seeing messages", b"PRIVATE", "JOURNAL_PERMISSION"),
+            (1, b"insufficient permissions", b"", "JOURNAL_PERMISSION"),
+            (0, b"Truncated PRIVATE", b"", "JOURNAL_INCOMPLETE"),
+            (1, b"", b"PRIVATE", "JOURNAL_INCOMPLETE"),
+            (1, b"", b"", "JOURNAL_INCOMPLETE"),
+            (0, b"", b"", "JOURNAL_INCOMPLETE"),
+            (0, b"", b"{PRIVATE}", "JOURNAL_INCOMPLETE"),
+            (0, b"", b'{"MESSAGE":"PRIVATE","__REALTIME_TIMESTAMP":true}', "JOURNAL_INCOMPLETE"),
+            (0, b"", b"x" * (disk.MAX_OUTPUT + 1), "JOURNAL_OUTPUT_LIMIT"),
+        ):
+            def run(args, **kwargs):
+                kwargs["stdout"].write(body)
+                kwargs["stderr"].write(warning)
+                return subprocess.CompletedProcess(args, rc)
+            with self.subTest(rc=rc, warning=warning), mock.patch.object(disk.subprocess, "run", side_effect=run):
+                value = disk.Collector().sample()
+                self.assertEqual((value["status"], value["reason_code"]), ("unavailable", code))
+                self.assertNotIn("PRIVATE", json.dumps(value))
+                with MonitorFixture() as f:
+                    disk.evaluate(f.store, value, value["at_ms"], f.settings)
+                    evidence = f.store.alerts()[0]["evidence"]
+                    self.assertEqual(evidence["reason_code"], code)
+                    self.assertEqual(evidence["action"], disk.ACTIONS[code])
+                    self.assertNotIn("PRIVATE", json.dumps(evidence))
+
+    def test_empty_visibility_check_shares_timeout_and_positive_match_needs_no_probe(self):
+        with mock.patch.object(disk.time, "monotonic", side_effect=[0, 0, 0, 3.01]), \
+             mock.patch.object(disk.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertEqual(disk.Collector().sample()["reason_code"], "JOURNAL_TIMEOUT")
+            self.assertEqual(run.call_count, 1)
+
+        def run(args, **kwargs):
+            kwargs["stdout"].write(records(["I/O error PRIVATE"])[0].encode())
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(disk.subprocess, "run", side_effect=run) as reader:
+            self.assertEqual(disk.summarize(disk.read_kernel_records(BASE), BASE)["errors"][0]["code"], "io_error")
+            self.assertEqual(reader.call_count, 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("journalctl"), "Linux journalctl required")
+    def test_system_journal_smoke(self):
+        # Empty CI containers and unprivileged logins cannot prove boot visibility.
+        probe = subprocess.run(["journalctl", "--system", "-k", "--boot", "--no-pager", "--output=json",
+                                "--output-fields=_TRANSPORT", "--lines", "1"], capture_output=True, timeout=3)
+        # Exercise the real parser with a guaranteed empty window, independent
+        # of the host's current error volume and any non-text kernel messages.
+        with mock.patch.object(disk, "MATCH", r"(?!)"):
+            sample = disk.Collector().sample()
+        if probe.returncode == 0 and probe.stdout and not probe.stderr:
+            self.assertEqual(sample["status"], "available")
+            self.assertEqual(sample["errors"], [])
+        else:
+            self.assertEqual(sample["status"], "unavailable")
+            self.assertIn(sample["reason_code"], ("JOURNAL_PERMISSION", "JOURNAL_INCOMPLETE"))
+
+    def test_status_uses_stable_actions_and_omits_unknown_error_counts(self):
+        args = node.build_parser().parse_args(["monitor", "status"])
+        for code in (*disk.ACTIONS, "PRIVATE"):
+            value = dict(enabled=True, running=True, storage="available", notifications={"state": "running"},
+                         alerts=[], disk_health=dict(status="unavailable", reason_code=code, action="PRIVATE"))
+            with mock.patch.object(node_monitor, "status", return_value=value), \
+                    contextlib.redirect_stdout(io.StringIO()) as buffer:
+                node_monitor.dispatch(args, None, node)
+            text = buffer.getvalue()
+            self.assertNotIn("PRIVATE", text)
+            self.assertNotIn("error categories", text)
+            self.assertIn(disk.ACTIONS.get(code, disk.ACTIONS["JOURNAL_UNAVAILABLE"]), text)
 
     def test_errors_fire_immediately_deduplicate_and_unknown_does_not_resolve(self):
         with MonitorFixture() as f:

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker/scripts/too
 import node_background_services as background
 import node_firewall as policy
 import node_operator as operator
+import node_monitor
 import usdb_node as node
 from common.background_services import BackgroundServicesFixture
 
@@ -44,6 +45,53 @@ class OperatorTests(unittest.TestCase):
         self.units.mkdir()
         self.caller = SimpleNamespace(pw_name="admin", pw_dir=str(self.home), pw_uid=1001)
         self.account = SimpleNamespace(pw_name="usdb", pw_dir=str(self.home), pw_uid=1002, pw_gid=1002, pw_shell="/bin/bash")
+
+    def test_journal_access_is_monitor_only_opt_in_preserved_and_reversible(self):
+        name = f"usdb-node-monitor-{BUNDLE}.service"
+        path = self.units / name
+        line = operator.JOURNAL_LINE
+        with mock.patch.object(operator, "UNIT_DIR", self.units), \
+             mock.patch.dict(os.environ, USDB_SYSTEMD_UNIT_DIR=str(self.units)):
+            original = operator.templates(self.home, RELEASE)
+            enabled = operator.templates(self.home, RELEASE, "enable")
+            self.assertFalse(any(line in content for content in original.values()))
+            self.assertEqual([key for key in original if original[key] != enabled[key]], [name])
+            self.assertEqual(enabled[name].replace(line, ""), original[name])
+            for key, content in original.items():
+                (self.units / key).write_text(content)
+            self.assertEqual(operator.changes(self.units, enabled), {path: enabled[name]})
+            path.write_text(enabled[name])
+            self.assertEqual(operator.templates(self.home, RELEASE), enabled)
+            upgraded = operator.templates(self.home, BUNDLE + "-r3")
+            self.assertIn(line, operator.changes(self.units, upgraded)[path])
+            layout = SimpleNamespace(bundle_id=BUNDLE, release_id=RELEASE,
+                                     node_env=self.home / ".config/usdb" / BUNDLE / "node.env")
+            context = node.ControllerInstallContext(launcher=self.home / ".local/bin/usdb-node",
+                docker_launcher=Path("/usr/bin/docker"), service_user="usdb", home=self.home)
+            self.assertEqual(operator.MARKER + node_monitor.render_unit(layout, node, context), enabled[name])
+            with mock.patch.object(background, "_probe", return_value={"UnitFileState": "enabled"}):
+                self.assertFalse(any(item["changed"] for item in background._plan(layout, node, context)))
+            with mock.patch.object(node, "_privileged_command") as privileged:
+                node_monitor.install(layout, node, context)
+                privileged.assert_not_called()
+            self.assertEqual(operator.changes(self.units, operator.templates(self.home, RELEASE, "disable")),
+                             {path: original[name]})
+            for extra in (" adm", "\n" + line.strip()):
+                path.write_text(enabled[name].replace(line, line.strip() + extra + "\n"))
+                with self.assertRaisesRegex(ValueError, "customized"):
+                    operator.changes(self.units, original)
+            path.write_text(enabled[name].removeprefix(operator.MARKER))
+            self.assertFalse(operator.monitor_journal(path))
+            with self.assertRaisesRegex(ValueError, "customized"):
+                operator.changes(self.units, enabled)
+
+    def test_missing_journal_group_blocks_only_an_explicit_grant_before_mutation(self):
+        with mock.patch.object(operator, "UNIT_DIR", self.units), mock.patch.object(os, "access", return_value=True), \
+             mock.patch.object(operator, "validate", return_value=self.home), \
+             mock.patch.object(operator.grp, "getgrnam", side_effect=KeyError), mock.patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "Missing systemd-journal"):
+                operator.prepare(self.account, RELEASE, True, "enable")
+            run.assert_not_called()
 
     def test_selection_preserves_old_operator_even_with_only_a_pending_upgrade(self):
         self.assertEqual(operator.select(self.caller, self.home, {}), "usdb")
@@ -137,6 +185,8 @@ class OperatorTests(unittest.TestCase):
              mock.patch.object(operator.pwd, "getpwnam", return_value=self.account), \
              mock.patch.object(operator, "prepare") as prepare, mock.patch.object(subprocess, "run") as run:
             operator.main(RELEASE, "no", False)
+            with self.assertRaisesRegex(ValueError, "dedicated managed"):
+                operator.main(RELEASE, "no", False, "enable")
             prepare.assert_not_called()
             run.assert_not_called()
 

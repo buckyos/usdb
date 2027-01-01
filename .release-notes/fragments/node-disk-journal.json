@@ -1,0 +1,19 @@
+{
+  "schema_version": "usdb-change-fragment:v1",
+  "change_id": "node-disk-journal",
+  "type": "fixed",
+  "scopes": ["node-runtime", "deployment"],
+  "summary": "Restore kernel storage monitoring and distinguish missing journal access from an empty error window",
+  "details": [
+    "Use the supported journalctl kernel filter. Confirm current-boot visibility before accepting an empty result, sharing one timeout across both queries.",
+    "The monitor, private console and updated USDBNode readers distinguish permissions, unsupported options, timeouts and incomplete evidence without exposing raw logs.",
+    "The dedicated installer preserves existing access by default. An administrator can explicitly grant full system journal reads to the monitor service and its children only."
+  ],
+  "operator_actions": [
+    "After upgrading, restart the active node monitor and check usdb-node monitor status. Existing journal readers need no additional permissions.",
+    "For JOURNAL_PERMISSION on a dedicated installation, review the full system journal exposure before choosing --monitor-journal enable or disable. Restart the monitor after changing this option.",
+    "For USDBNode, update file readers and the BuckyOS app before enabling a collector that writes v5 snapshots."
+  ],
+  "compatibility": {"network_reset": false, "data_rebuild": false, "config_change": false, "restart_required": true},
+  "references": ["https://github.com/buckyos/usdb/issues/54"]
+}

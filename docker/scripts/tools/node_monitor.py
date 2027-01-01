@@ -375,8 +375,12 @@ def installed_unit_paths(layout, node):
     return tuple(path for path in (current, legacy) if path.is_file())
 
 
-def render_unit(layout, node, context):
+def render_unit(layout, node, context, *, journal=None):
     """No Requires=docker: unexpected Docker outages must remain observable."""
+    import node_operator
+    if journal is None:
+        journal = context.service_user == node_operator.OPERATOR and node_operator.monitor_journal(unit_path(layout, node))
+    groups = node_operator.JOURNAL_LINE if journal else ""
     quote = node._systemd_quote
     command = " ".join(quote(str(v)) for v in (context.launcher, "--node-env", layout.node_env, "monitor", "run"))
     return f"""[Unit]
@@ -386,7 +390,7 @@ After=network.target
 [Service]
 Type=simple
 User={context.service_user}
-Environment={quote(f'HOME={context.home}')}
+{groups}Environment={quote(f'HOME={context.home}')}
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment={quote(f'{RELEASE_ENV}={layout.release_id}')}
 ExecStart={command}
@@ -546,8 +550,15 @@ def dispatch(args, layout, node):
         print(f"Resource history: {history.get('state', 'not_started')}; last sample={sampled}; "
               f"capacity evictions={history.get('capacity_evictions', 0)}; failed samples={history.get('failed_samples', 0)}")
         disk = result.get("disk_health", {})
-        print(f"Disk kernel observation: {disk.get('status', 'not_started')}; "
-              f"recent error categories={len(disk.get('errors', []))} (current boot, last 24h)")
+        print(f"Disk kernel observation: {disk.get('status', 'not_started')} (current boot, last 24h)")
+        if disk.get("status") == "available":
+            print(f"  Recent error categories: {len(disk.get('errors', []))}, truncated={disk.get('truncated', False)}")
+        elif disk.get("status") == "unavailable":
+            from node_disk_health import ACTIONS
+            code = disk.get("reason_code")
+            if not isinstance(code, str) or code not in ACTIONS:
+                code = "JOURNAL_UNAVAILABLE"
+            print(f"  {code}: {ACTIONS[code]}")
         delivery = result["notifications"]
         counts = delivery.get("counts", {})
         print(f"Active/pending alerts: {len(result['alerts'])}; notifications: {delivery['state']}; "
